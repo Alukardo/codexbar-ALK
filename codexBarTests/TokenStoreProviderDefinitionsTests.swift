@@ -397,6 +397,227 @@ final class TokenStoreProviderDefinitionsTests: CodexBarTestCase {
         }
     }
 
+    func testExplicitThirdPartySelectionOverridesOldTargetAndRollsBackOnFailure() throws {
+        let oauth = try self.oauthProvider()
+        let provider = self.compatibleProvider(accounts: [self.apiAccount("a"), self.apiAccount("b")])
+        let sync = ProviderMigrationSynchronizer()
+        let store = try self.makeStore(active: oauth, providers: [oauth, provider],
+            hybridTarget: .init(providerId: oauth.id), syncService: sync)
+        try store.activateCustomProvider(providerID: provider.id, accountID: "a")
+        XCTAssertEqual(store.resolvedRoute?.targetAccount.id, "a")
+        XCTAssertNil(store.config.openAI.hybridTargetSelection)
+        XCTAssertEqual(SwitchJournalStore().activationHistory().last?.providerID, provider.id)
+        let before = try self.toml()
+        sync.failWrites = true
+        XCTAssertThrowsError(try store.activateCustomProvider(providerID: provider.id, accountID: "b"))
+        XCTAssertEqual(try self.toml(), before)
+        XCTAssertEqual(try CodexBarConfigStore().load().active.accountId, "a")
+        XCTAssertEqual(store.resolvedRoute?.targetAccount.id, "a")
+    }
+
+    func testLegacyBridgeReplacesAuthenticationAndModelWithoutForwardingIdentity() throws {
+        let provider = self.compatibleProvider(accounts: [self.apiAccount("a")])
+        let store = try self.makeStore(active: provider, providers: [provider])
+        let route = try LegacyThreadRoute(XCTUnwrap(store.resolvedRoute))
+        let input = ParsedGatewayRequest(method: "POST", path: route.prefix + "/responses",
+            headers: ["authorization": "Bearer fixture-only", "chatgpt-account-id": "fixture", "cookie": "fixture"],
+            body: Data(#"{"model":"old","service_tier":"priority","input":"hello"}"#.utf8))
+        let output = try route.upstream(input)
+        XCTAssertEqual(output.url?.absoluteString, "https://example.invalid/v1/responses")
+        XCTAssertEqual(output.value(forHTTPHeaderField: "Authorization"), "Bearer test-key-a")
+        XCTAssertNil(output.value(forHTTPHeaderField: "ChatGPT-Account-ID"))
+        XCTAssertNil(output.value(forHTTPHeaderField: "Cookie"))
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(output.httpBody)) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "vendor-model")
+        XCTAssertNil(body["service_tier"])
+        XCTAssertThrowsError(try route.upstream(.init(method: "POST", path: "/v1/responses", headers: [:], body: input.body)))
+    }
+
+    func testSelectingCompatibleAccountInAggregateModeDoesNotRevertToOpenAI() throws {
+        let oauth = try self.oauthProvider()
+        let provider = self.compatibleProvider(accounts: [self.apiAccount("a")])
+        let store = try self.makeStore(active: oauth, providers: [oauth, provider])
+        try store.updateOpenAIAccountUsageMode(.aggregateGateway)
+        try store.activateCustomProvider(providerID: provider.id, accountID: "a")
+        XCTAssertEqual(store.resolvedRoute?.targetProvider.id, provider.id)
+        XCTAssertEqual(store.resolvedRoute?.targetAccount.id, "a")
+        XCTAssertFalse(try self.toml().contains("chatgpt.com/backend-api/codex"))
+        XCTAssertThrowsError(try store.activate(XCTUnwrap(store.accounts.first), automatic: true))
+        try store.updateOpenAIAccountUsageMode(.switchAccount)
+        XCTAssertEqual(store.resolvedRoute?.targetProvider.id, provider.id)
+        try store.activate(XCTUnwrap(store.accounts.first))
+        XCTAssertEqual(store.resolvedRoute?.targetProvider.id, oauth.id)
+        XCTAssertFalse(try self.toml().contains("/alk/"))
+    }
+
+    func testLiveSwitchKeepsOriginalTargetUntilDesktopRestarts() throws {
+        let oauth = try oauthProvider()
+        let provider = compatibleProvider(accounts: [apiAccount("a"), apiAccount("b")])
+        try writeConfig(.init(active: .init(providerId: oauth.id, accountId: oauth.activeAccountId),
+                              providers: [oauth, provider]))
+        var pids: Set<pid_t> = [1234]
+        let sync = ProviderMigrationSynchronizer()
+        func load() -> TokenStore {
+            TokenStore(syncService: sync, openAIAccountGatewayService: ProviderDefinitionOpenAIGatewayStub(),
+                       codexRunningProcessIDs: { pids })
+        }
+        let store = load()
+        sync.failWrites = true
+        XCTAssertThrowsError(try store.activateCustomProvider(providerID: provider.id, accountID: "a"))
+        XCTAssertNil(store.pendingDesktopRoute)
+        sync.failWrites = false
+        try store.activateCustomProvider(providerID: provider.id, accountID: "a")
+        try store.activateCustomProvider(providerID: provider.id, accountID: "b")
+        XCTAssertEqual(store.pendingDesktopRoute?.providerID, oauth.id)
+        XCTAssertEqual(try CodexBarConfigStore().load().active.accountId, "b")
+        let reopened = load()
+        XCTAssertEqual(reopened.pendingDesktopRoute, store.pendingDesktopRoute)
+        pids = []
+        reopened.refreshDesktopRoute()
+        XCTAssertNotNil(reopened.pendingDesktopRoute)
+        pids = [5678]
+        reopened.refreshDesktopRoute()
+        XCTAssertNil(reopened.pendingDesktopRoute)
+        try reopened.setOfficialPoolEnabled(true)
+        XCTAssertEqual(reopened.pendingDesktopRoute?.accountID, "b")
+        XCTAssertTrue(reopened.isOfficialPoolSelected)
+        pids = [6789]
+        reopened.refreshDesktopRoute()
+        XCTAssertNil(reopened.pendingDesktopRoute)
+    }
+
+    func testObservedRequestTargetsAreSeparatedByEndpointAndStatus() throws {
+        try CodexPaths.ensureDirectories()
+        let direct = URL(string: "https://third.invalid/v1")!
+        let bridge = URL(string: "http://127.0.0.1:1456/alk/mock/v1")!
+        let inputs = [(direct.absoluteString, 200), (bridge.absoluteString, 200),
+                      ("https://chatgpt.com/backend-api/codex", 200), ("https://third.invalid/other", 200),
+                      (direct.absoluteString, 429)]
+        try RuntimeSQLiteFixtureSupport.writeLogsDatabase(at: CodexPaths.logsSQLiteURL, logs:
+            inputs.map { url, status in
+                .init(threadID: "fixture", timestamp: 100, target: "codex_http_client::client",
+                      body: "trace method=POST url=\(url)/responses status=\(status) OK")
+            })
+        let result = RouteObservation.read(dbURL: CodexPaths.logsSQLiteURL, since: Date(timeIntervalSince1970: 99),
+                                           direct: direct, bridge: bridge)
+        let old = try XCTUnwrap(URL(string: "https://third.invalid/other"))
+        let pending = RouteObservation.readSample(dbURL: CodexPaths.logsSQLiteURL, since: Date(timeIntervalSince1970: 99),
+                                                  direct: direct, bridge: bridge, previous: old).counts
+        XCTAssertEqual(pending.previous, 1)
+        XCTAssertEqual(pending.direct, 1)
+        XCTAssertEqual(pending.localGateway, 1)
+        XCTAssertEqual(pending.official, 1)
+        XCTAssertEqual(pending.failed, 1)
+        XCTAssertEqual(result, RouteObservation(direct: 1, bridge: 1, official: 1, other: 1, failed: 1, available: true))
+    }
+
+    func testManualPoolRoundTripsAndRollback() throws {
+        let oauth = try oauthProvider()
+        let relay = compatibleProvider(accounts: [apiAccount("a"),apiAccount("b")])
+        var second = compatibleProvider(accounts: [apiAccount("c")])
+        second.id = "relay-two"
+        second.baseURL = "https://second.invalid/v1"
+        try writeConfig(.init(active:.init(providerId:oauth.id, accountId:oauth.activeAccountId), providers:[oauth,relay,second]))
+        var running: Set<pid_t> = [100]
+        let sync = ProviderMigrationSynchronizer()
+        func reload() -> TokenStore {
+            TokenStore(syncService:sync,openAIAccountGatewayService:ProviderDefinitionOpenAIGatewayStub(),
+                       codexRunningProcessIDs:{ running },loadServiceTierCatalog:{ nil })
+        }
+        var store = reload()
+        let manual = try XCTUnwrap(store.accounts.first)
+        var count = 0
+        func verify(_ id:String, _ auto:Bool = false) throws {
+            count += 1
+            let saved = try CodexBarConfigStore().load()
+            let disk = try CodexRouteResolver.resolve(config:saved)
+            let expected = id == "openai-test" ? oauth.id : id == "c" ? second.id : relay.id
+            XCTAssertTrue(CodexSyncService().matchesRoute(disk, config: saved))
+            XCTAssertEqual(disk.targetAccount.id,id)
+            XCTAssertEqual(disk.targetProvider.id,expected)
+            XCTAssertEqual(store.resolvedRoute?.targetAccount.id,id)
+            XCTAssertEqual(store.isOfficialPoolSelected,auto)
+            XCTAssertEqual(disk.routesOpenAITargetThroughGateway,auto)
+            let text = try toml()
+            if expected == oauth.id {
+                XCTAssertEqual(text.contains("openai_base_url = "),auto)
+                XCTAssertFalse(text.contains("/alk/"))
+                XCTAssertTrue(text.contains("model_provider = \"openai\"") || text.contains("model_provider = \"codexbar.openai-oauth\""))
+            } else {
+                XCTAssertTrue(text.contains("model_provider = \"codexbar.\(expected)\""))
+                XCTAssertTrue(text.contains("/alk/"))
+                XCTAssertTrue(text.contains("test-key-" + id))
+            }
+        }
+        func relayTo(_ id:String) throws {
+            try store.activateCustomProvider(providerID: id == "c" ? second.id : relay.id, accountID:id)
+            try verify(id)
+        }
+        func toggle(_ enabled: Bool, _ expected: String = "openai-test") throws {
+            try store.setOfficialPoolEnabled(enabled)
+            try verify(expected,enabled)
+        }
+        try toggle(true)
+        XCTAssertEqual(store.pendingDesktopRoute?.accountID,manual.accountId)
+        try toggle(false)
+        XCTAssertNil(store.pendingDesktopRoute)
+        XCTAssertTrue(store.legacyPoolActive)
+        running = [101]
+        store.refreshDesktopRoute()
+        XCTAssertFalse(store.legacyPoolActive)
+        try relayTo("a")
+        try store.activate(manual)
+        try verify("openai-test")
+        XCTAssertNil(store.pendingDesktopRoute)
+        running = []
+        try relayTo("a")
+        running = [300]
+        try relayTo("b")
+        XCTAssertEqual(store.pendingDesktopRoute?.accountID,"a")
+        XCTAssertTrue(AccountTraffic.current.allowsSelection(saved:false))
+        XCTAssertFalse(AccountTraffic.idle.allowsSelection(saved:true))
+        XCTAssertTrue(AccountTraffic.warning("429").allowsSelection(saved:true))
+        try relayTo("a")
+        XCTAssertNil(store.pendingDesktopRoute)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:DesktopRouteSnapshot.file.path))
+        try relayTo("c")
+        try toggle(true)
+        store = reload()
+        try toggle(false,"c")
+        XCTAssertEqual(store.pendingDesktopRoute?.accountID,"a")
+        try relayTo("a")
+        store = reload()
+        XCTAssertNil(store.pendingDesktopRoute)
+        try verify("a")
+        for _ in 0..<10 {
+            try relayTo("b")
+            try relayTo("c")
+            try toggle(true)
+            try toggle(false,"c")
+            try relayTo("a")
+            XCTAssertNil(store.pendingDesktopRoute)
+        }
+        sync.failWrites = true
+        XCTAssertThrowsError(try store.setOfficialPoolEnabled(true))
+        sync.failWrites = false
+        try verify("a")
+        XCTAssertNil(store.pendingDesktopRoute)
+        try toggle(true)
+        sync.failWrites = true
+        XCTAssertThrowsError(try store.setOfficialPoolEnabled(false))
+        sync.failWrites = false
+        try verify("openai-test",true)
+        XCTAssertEqual(store.pendingDesktopRoute?.accountID,"a")
+        try toggle(false,"a")
+        XCTAssertNil(store.pendingDesktopRoute)
+        XCTAssertFalse(store.legacyPoolActive)
+        XCTAssertGreaterThan(count,60)
+        let saved = try CodexBarConfigStore().load()
+        let route = try CodexRouteResolver.resolve(config: saved)
+        try CodexPaths.writeSecureFile(Data("model_provider = \"openai\"".utf8), to: CodexPaths.configTomlURL)
+        XCTAssertFalse(CodexSyncService().matchesRoute(route, config: saved))
+    }
+
     private func legacyDeepSeekProvider(accounts: [CodexBarProviderAccount]) -> CodexBarProvider {
         var provider = self.compatibleProvider(accounts: accounts, wireAPI: .chat)
         provider.presetID = "deepseek"

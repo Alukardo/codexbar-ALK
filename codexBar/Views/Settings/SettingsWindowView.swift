@@ -71,7 +71,7 @@ struct SettingsWindowView: View {
                 }
 
                 HStack(spacing: 10) {
-                    Text(L.zh ? "账户、额度及模型价格需保存；其余设置即时生效" : "Save account, quota and pricing edits; other preferences apply immediately")
+                    Text(L.zh ? "此处的账号、额度及模型价格需保存，其他设置即时生效" : "Save account, routing, quota and pricing edits")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(SettingsPalette.muted)
 
@@ -92,7 +92,7 @@ struct SettingsWindowView: View {
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .tint(SettingsPalette.mint)
-                    .foregroundStyle(SettingsPalette.canvas)
+                    .accessibilityIdentifier("codexbar.settings.save")
                     .disabled(self.coordinator.hasChanges == false)
                 }
             }
@@ -224,6 +224,7 @@ struct SettingsWindowView: View {
                 .background(isExpanded ? SettingsPalette.cardRaised : SettingsPalette.card)
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("codexbar.settings." + page.rawValue)
             .accessibilityAddTraits(isExpanded ? [.isSelected] : [])
 
             if isExpanded {
@@ -243,7 +244,7 @@ struct SettingsWindowView: View {
     private func summary(for page: SettingsPage) -> String {
         switch page {
         case .accounts:
-            return L.zh ? "\(self.store.accounts.count) 个账户" : "\(self.store.accounts.count) accounts"
+            return L.zh ? "调度策略 · 登录 · 网络" : "Routing · Login · Network"
         case .general:
             return L.zh ? "启动 · 更新 · 语言" : "Startup · Updates · Language"
         case .main:
@@ -356,6 +357,7 @@ struct SettingsContentCard: ViewModifier {
 }
 
 private struct SettingsAccountsPage: View {
+    @AppStorage(DesktopRouteSnapshot.reminderKey) private var remindAfterSwitch = true
     @ObservedObject var store: TokenStore
     @ObservedObject var coordinator: SettingsWindowCoordinator
 
@@ -372,28 +374,42 @@ private struct SettingsAccountsPage: View {
         )
     }
 
+    private var preview: ResolvedCodexRoute? {
+        var config = store.config
+        do {
+            try SettingsSaveRequestApplier.apply(coordinator.makeSaveRequests(), to: &config)
+            return try CodexRouteResolver.resolve(config: config)
+        } catch { return nil }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(L.zh ? "Codex 账户与请求目标" : "Codex accounts and request targets")
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(SettingsPalette.muted)
-                .padding(.bottom, 6)
-
-            SettingsAccountUsageModeSection(
-                mode: Binding(
-                    get: { self.coordinator.draft.accountUsageMode },
-                    set: { self.coordinator.update(\.accountUsageMode, to: $0, field: .accountUsageMode) }
-                )
-            )
+            Text(L.zh ? "在额度面板点击「使用」指定账号，或打开「自动调度」使用官方账号池。" : "In Limits, choose Use for a specific account or turn on Auto routing for the OpenAI pool.")
+                .font(.system(size: 11)).foregroundStyle(SettingsPalette.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 12)
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(L.zh ? "切换后提醒重启 Codex" : "Remind me to restart Codex after switching", isOn: $remindAfterSwitch)
+                    .accessibilityIdentifier("codexbar.route.reminder")
+                Text(L.zh ? "立即生效。关闭后仍显示重启前的请求目标、已保存的新目标和 HTTP 观测。"
+                          : "Applies immediately. Both targets and HTTP observations remain visible.")
+                    .font(.system(size: 11)).foregroundStyle(SettingsPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             .modifier(SettingsContentCard())
 
-            if self.coordinator.draft.accountUsageMode == .aggregateGateway {
+            DisclosureGroup(L.zh ? "官方自动调度策略" : "OpenAI pool settings") {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle(L.reserveActiveAccountQuotaTitle, isOn: Binding(
                         get: { self.coordinator.draft.reserveActiveAccountQuota },
                         set: { self.coordinator.update(\.reserveActiveAccountQuota, to: $0, field: .reserveActiveAccountQuota) }
                     ))
                     .accessibilityIdentifier("codexbar.reserve-active-quota-toggle")
+                    if let id = store.config.oauthProvider()?.activeAccount?.id,
+                       let item = coordinator.orderedAccounts.first(where: { $0.id == id }) {
+                        Text((L.zh ? "预留账号  " : "Reserve for  ") + item.title)
+                            .font(.system(size: 11)).foregroundStyle(SettingsPalette.muted)
+                    }
                     Stepper(value: self.quotaReservePercent, in: 1...100) {
                         HStack(spacing: 6) {
                             Text(L.reserveActiveAccountQuotaPercentTitle)
@@ -408,7 +424,8 @@ private struct SettingsAccountsPage: View {
                         }
                     }
                     .accessibilityIdentifier("codexbar.reserve-active-quota-percent-stepper")
-                    Text(L.reserveActiveAccountQuotaHint(percent: self.coordinator.draft.reserveActiveAccountQuotaPercent))
+                    .disabled(!coordinator.draft.reserveActiveAccountQuota)
+                    Text(L.zh ? "剩余额度达到预留比例时，该账号停止接收新请求。其他账号用尽时仍保留这部分额度。" : "At this threshold the account stops taking new requests, even if other accounts run out.")
                         .font(.system(size: 11))
                         .foregroundStyle(SettingsPalette.muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -416,80 +433,74 @@ private struct SettingsAccountsPage: View {
                 .modifier(SettingsContentCard())
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle(L.quotaWindowStartSettingTitle, isOn: Binding(
-                    get: { self.coordinator.draft.showsQuotaWindowStart },
-                    set: { self.coordinator.update(\.showsQuotaWindowStart, to: $0, field: .showsQuotaWindowStart) }
-                ))
-                .accessibilityIdentifier("codexbar.quota-window-start-toggle")
-                Text(L.alignQuotaHint)
-                    .font(.system(size: 11))
-                    .foregroundStyle(SettingsPalette.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .modifier(SettingsContentCard())
-
-            SettingsAggregateGatewayProxySection(
-                proxyURL: Binding(
-                    get: { self.coordinator.draft.aggregateGatewayProxyURL ?? "" },
-                    set: {
-                        self.coordinator.update(
-                            \.aggregateGatewayProxyURL,
-                            to: CodexBarOpenAISettings.normalizedAggregateGatewayProxyURL($0),
-                            field: .aggregateGatewayProxyURL
+            DisclosureGroup(L.zh ? "登录身份与网络" : "Login and network") {
+                SettingsRemoteConnectionAccountSection(
+                    accounts: self.coordinator.remoteConnectionSelectableAccounts,
+                    remoteOnlyAccounts: self.coordinator.remoteConnectionAccounts,
+                    selectedAccountID: Binding(
+                        get: { self.coordinator.draft.remoteConnectionAccountID },
+                        set: { self.coordinator.update(\.remoteConnectionAccountID, to: $0, field: .remoteConnectionAccountID) }
+                    ),
+                    onLoginRemoteConnectionAccount: self.startRemoteConnectionLogin
+                )
+                .modifier(SettingsContentCard())
+                if preview?.routesOpenAITargetThroughGateway == true {
+                    SettingsAggregateGatewayProxySection(
+                        proxyURL: Binding(
+                            get: { self.coordinator.draft.aggregateGatewayProxyURL ?? "" },
+                            set: {
+                                self.coordinator.update(
+                                    \.aggregateGatewayProxyURL,
+                                    to: CodexBarOpenAISettings.normalizedAggregateGatewayProxyURL($0),
+                                    field: .aggregateGatewayProxyURL
+                                )
+                            }
                         )
-                    }
-                )
-            )
-            .modifier(SettingsContentCard())
-
-            SettingsWebSocketSupportSection(
-                mode: Binding(
-                    get: { self.coordinator.draft.webSocketSupportOverride },
-                    set: {
-                        self.coordinator.update(
-                            \.webSocketSupportOverride,
-                            to: $0,
-                            field: .webSocketSupportOverride
-                        )
-                    }
-                )
-            )
-            .modifier(SettingsContentCard())
-
-            SettingsAccountOrderingModeSection(
-                mode: Binding(
-                    get: { self.coordinator.draft.accountOrderingMode },
-                    set: { self.coordinator.update(\.accountOrderingMode, to: $0, field: .accountOrderingMode) }
-                )
-            )
-            .modifier(SettingsContentCard())
-
-
-            SettingsRemoteConnectionAccountSection(
-                accounts: self.coordinator.remoteConnectionSelectableAccounts,
-                remoteOnlyAccounts: self.coordinator.remoteConnectionAccounts,
-                selectedAccountID: Binding(
-                    get: { self.coordinator.draft.remoteConnectionAccountID },
-                    set: { self.coordinator.update(\.remoteConnectionAccountID, to: $0, field: .remoteConnectionAccountID) }
-                ),
-                onLoginRemoteConnectionAccount: self.startRemoteConnectionLogin
-            )
-            .modifier(SettingsContentCard())
-
-            SettingsHybridTargetSection(
-                options: self.coordinator.draft.hybridTargetOptions,
-                selection: Binding(
-                    get: { self.coordinator.draft.hybridTargetSelection },
-                    set: { self.coordinator.update(\.hybridTargetSelection, to: $0, field: .hybridTargetSelection) }
-                )
-            )
-            .modifier(SettingsContentCard())
-
-            if self.coordinator.showsManualAccountOrderSection {
-                SettingsAccountOrderSection(coordinator: self.coordinator)
+                    )
                     .modifier(SettingsContentCard())
+                }
+                SettingsWebSocketSupportSection(
+                    mode: Binding(
+                        get: { self.coordinator.draft.webSocketSupportOverride },
+                        set: {
+                            self.coordinator.update(
+                                \.webSocketSupportOverride,
+                                to: $0,
+                                field: .webSocketSupportOverride
+                            )
+                        }
+                    )
+                )
+                .modifier(SettingsContentCard())
             }
+            .modifier(SettingsContentCard())
+
+            DisclosureGroup(L.zh ? "官方账号排序与额度对齐" : "Official account order and quota alignment") {
+                SettingsAccountOrderingModeSection(
+                    mode: Binding(
+                        get: { self.coordinator.draft.accountOrderingMode },
+                        set: { self.coordinator.update(\.accountOrderingMode, to: $0, field: .accountOrderingMode) }
+                    )
+                )
+                .modifier(SettingsContentCard())
+                if self.coordinator.showsManualAccountOrderSection {
+                    SettingsAccountOrderSection(coordinator: self.coordinator)
+                        .modifier(SettingsContentCard())
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(L.quotaWindowStartSettingTitle, isOn: Binding(
+                        get: { self.coordinator.draft.showsQuotaWindowStart },
+                        set: { self.coordinator.update(\.showsQuotaWindowStart, to: $0, field: .showsQuotaWindowStart) }
+                    ))
+                    .accessibilityIdentifier("codexbar.quota-window-start-toggle")
+                    Text(L.alignQuotaHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(SettingsPalette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .modifier(SettingsContentCard())
+            }
+            .modifier(SettingsContentCard())
         }
     }
 
@@ -682,55 +693,6 @@ private struct SettingsUpdatesInfoRow: View {
     }
 }
 
-private struct SettingsAccountUsageModeSection: View {
-    @Binding var mode: CodexBarOpenAIAccountUsageMode
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(L.accountUsageModeTitle)
-                .font(.system(size: 12, weight: .medium))
-
-            Text(L.accountUsageModeHint)
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(CodexBarOpenAIAccountUsageMode.allCases) { option in
-                    Button {
-                        self.mode = option
-                    } label: {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: self.mode == option ? "largecircle.fill.circle" : "circle")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(self.mode == option ? .accentColor : .secondary)
-                                .padding(.top, 2)
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(option.title)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(.primary)
-                                Text(option.detail)
-                                    .font(.system(size: 10))
-                                    .foregroundColor(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 10)
-                        .overlay(alignment: .bottom) {
-                            SettingsPalette.divider.frame(height: 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-}
-
 private struct SettingsAggregateGatewayProxySection: View {
     @Binding var proxyURL: String
 
@@ -915,55 +877,6 @@ private struct SettingsRemoteConnectionAccountSection: View {
                 Text(L.remoteConnectionAccountMissingDetail(selectedAccountID))
                     .font(.system(size: 10))
                     .foregroundColor(.red)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        }
-    }
-}
-
-private struct SettingsHybridTargetSection: View {
-    let options: [SettingsHybridTargetOption]
-    @Binding var selection: CodexBarHybridTargetSelection?
-
-    private var selectionOptions: [(CodexBarHybridTargetSelection?, String)] {
-        var choices: [(CodexBarHybridTargetSelection?, String)] = [(nil, L.requestTargetDisabled)]
-        choices += self.options.map { (Optional($0.selection), $0.title) }
-        if let selection, !self.options.contains(where: { $0.selection == selection }) {
-            choices.append((selection, L.requestTargetDisabled))
-        }
-        return choices
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(L.requestTargetTitle)
-                .font(.system(size: 12, weight: .medium))
-
-            Text(L.requestTargetHint)
-                .font(.system(size: 10))
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if self.options.isEmpty {
-                Text(L.requestTargetEmpty)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-            }
-
-            SettingsSelectionField(
-                L.requestTargetTitle,
-                selection: self.$selection,
-                options: self.selectionOptions,
-                showsLabel: false
-            )
-            .frame(maxWidth: 360, alignment: .leading)
-
-            if let selection,
-               let option = self.options.first(where: { $0.selection == selection }) {
-                Text(option.detail)
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -1270,7 +1183,7 @@ private struct SettingsModelPricingRow: View {
 private extension SettingsPage {
     var title: String {
         switch self {
-        case .accounts: return L.zh ? "账户与路由" : "Accounts and routing"
+        case .accounts: return L.zh ? "账号与路由" : "Accounts and routing"
         case .general: return L.zh ? "常规" : "General"
         case .main: return L.zh ? "主画面" : "Main"
         case .window: return L.zh ? "窗口" : "Window"
@@ -1293,26 +1206,6 @@ private extension SettingsPage {
         case .usage: return "gauge.with.needle"
         case .subscriptions: return "creditcard"
         case .sync: return "arrow.triangle.2.circlepath"
-        }
-    }
-}
-
-private extension CodexBarOpenAIAccountUsageMode {
-    var title: String {
-        switch self {
-        case .switchAccount:
-            return L.accountUsageModeSwitch
-        case .aggregateGateway:
-            return L.accountUsageModeAggregate
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .switchAccount:
-            return L.accountUsageModeSwitchHint
-        case .aggregateGateway:
-            return L.accountUsageModeAggregateHint
         }
     }
 }

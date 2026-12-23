@@ -106,7 +106,7 @@ final class CodexQuotaResumeCoordinator: ObservableObject, LifecycleControlling 
             let auth = json?["tokens"] as? [String: Any]
             return CodexQuotaResumeAccountResolution.resolve(
                 mode: tokens.config.openAI.accountUsageMode,
-                isOpenAIProvider: tokens.activeProvider?.kind == .openAIOAuth,
+                isOpenAIProvider: tokens.resolvedRoute?.targetProvider.kind == .openAIOAuth,
                 activeAccount: tokens.activeAccount(),
                 authRemoteAccountID: auth?["account_id"] as? String,
                 authAccessToken: auth?["access_token"] as? String

@@ -144,13 +144,31 @@ final class ApplicationPreferencesTests: CodexBarTestCase {
         store.toggleManagementToolCollapsed("codex")
         store.setManagementToolCollapsed("openCode", collapsed: true)
         store.moveManagementTool("claudeCode", by: -1)
-        store.moveManagementTool("openCode", by: -1)
+        store.moveManagementTool("openCode", by: -1) // 隐藏项不可在额度面板移动
         let restored = ApplicationPreferencesStore(defaults: defaults)
-        XCTAssertEqual(restored.preferences.toolOrder, ["cursor", "claudeCode", "openCode", "codex", "deepSeekHarness", "antigravity"])
+        XCTAssertEqual(restored.preferences.toolOrder, ["cursor", "claudeCode", "codex", "openCode", "deepSeekHarness", "antigravity"])
         XCTAssertEqual(restored.preferences.collapsedManagementTools, ApplicationPreferences.allTools.filter { $0 != "codex" })
         XCTAssertEqual(restored.preferences.disabledTools, ["openCode"], "软件折叠和排序不得自动启用或暂停采集")
         XCTAssertEqual(restored.preferences.customDataDirectories, ["claudeCode": "/fixture/claude"])
         XCTAssertFalse(restored.preferences.isManagementToolCollapsed("codex"))
+    }
+
+    func testLimitsVisibilityAndOrderingSkipHiddenTools() throws {
+        let suite = "codexbar.limits." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let old = Data(#"{"disabledTools":["claudeCode","openCode","cursor","deepSeekHarness","antigravity"]}"#.utf8)
+        defaults.set(old, forKey: ApplicationPreferencesStore.defaultsKey)
+        let store = ApplicationPreferencesStore(defaults: defaults)
+        XCTAssertEqual(store.preferences.enabledTools, ["codex"])
+        store.update { $0.disabledTools.append("codex") }
+        XCTAssertTrue(store.preferences.enabledTools.isEmpty)
+        let restored = ApplicationPreferencesStore(defaults: defaults)
+        restored.update { $0.disabledTools.removeAll { $0 == "codex" || $0 == "cursor" } }
+        restored.moveManagementTool("cursor", by: -1)
+        XCTAssertEqual(restored.preferences.enabledTools, ["cursor", "codex"])
+        XCTAssertEqual(restored.preferences.toolOrder, ["cursor", "claudeCode", "openCode", "codex", "deepSeekHarness", "antigravity"])
+        XCTAssertEqual(ApplicationPreferencesStore(defaults: defaults).preferences.enabledTools, ["cursor", "codex"])
     }
 
     func testEveryManagementSoftwareKeepsItsOwnPersistedExpansionState() throws {

@@ -56,16 +56,19 @@ final class ApplicationPreferencesStore: ObservableObject {
         self.setManagementToolCollapsed(tool, collapsed: !self.preferences.isManagementToolCollapsed(tool))
     }
 
-    /// Moves a section in the shared software order, including Codex and paused clients.
-    /// An out-of-range destination stops at the nearest edge; unknown IDs are ignored.
+    /// 只移动可见行，保留隐藏项目在设置列表中的位置。
     func moveManagementTool(_ tool: String, by offset: Int) {
-        guard ApplicationPreferences.allTools.contains(tool),
-              let index = self.preferences.toolOrder.firstIndex(of: tool) else { return }
-        let boundedOffset = min(max(offset, -index), self.preferences.toolOrder.count - 1 - index)
-        guard boundedOffset != 0 else { return }
+        var visible = self.preferences.enabledTools
+        guard let index = visible.firstIndex(of: tool) else { return }
+        let steps = min(max(offset, -index), visible.count - 1 - index)
+        guard steps != 0 else { return }
+        visible.remove(at: index)
+        visible.insert(tool, at: index + steps)
         self.update { preferences in
-            preferences.toolOrder.remove(at: index)
-            preferences.toolOrder.insert(tool, at: index + boundedOffset)
+            var order = preferences.toolOrder
+            let slots = order.indices.filter { visible.contains(order[$0]) }
+            for (slot, key) in zip(slots, visible) { order[slot] = key }
+            preferences.toolOrder = order
         }
     }
 

@@ -1,5 +1,71 @@
 import SwiftUI
 
+enum AccountTraffic: Equatable {
+    case current, idle, warning(String)
+
+    var hint: String {
+        switch self {
+        case .current: return L.zh ? "当前流量账号" : "Current route"
+        case .idle: return L.zh ? "当前未使用" : "Not in use."
+        case .warning(let reason): return reason
+        }
+    }
+    private var color: Color {
+        switch self {
+        case .current: return .green
+        case .idle: return .orange
+        case .warning: return .red
+        }
+    }
+
+    var indicator: some View {
+        Circle().fill(color).frame(width: 7, height: 7)
+            .accessibilityLabel(hint).help(hint)
+    }
+
+    static var automaticHint: String {
+        L.zh ? "请先关闭自动调度，再手动选择账号。" : "Turn off automatic routing to select an account."
+    }
+
+    func allowsSelection(saved: Bool) -> Bool {
+        if case .warning = self { return true }
+        return !saved
+    }
+
+    @MainActor func useButton(automatic: Bool = false, saved: Bool? = nil, _ action: @escaping () -> Void) -> some View {
+        let selected = saved ?? (self == .current)
+        let enabled = !automatic && allowsSelection(saved: selected)
+        let reason = automatic ? Self.automaticHint : !enabled
+            ? (L.zh ? "已选为请求目标" : "Already selected")
+            : self == .current ? (L.zh ? "恢复到重启前的账号" : "Restore the original account") : hint
+        return Button(action: action) {
+            Text(L.useBtn)
+                .font(MenuSurface.font(size: 10, weight: .medium))
+                .foregroundStyle(enabled ? Color.white : Color.white.opacity(0.56))
+                .frame(width: 36, height: 16)
+                .background(RoundedRectangle(cornerRadius: 5)
+                    .fill(enabled ? Color.blue : Color.white.opacity(0.13)))
+                .contentShape(Rectangle())
+        }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .disabled(!enabled)
+            .accessibilityHint(reason)
+            .overlay { if !enabled { Color.clear.contentShape(Rectangle()).help(reason) } }
+            .help(reason)
+    }
+
+    static func official(_ account: TokenAccount, current: Bool, reserve: Bool, failure: String?) -> Self {
+        if account.isBanned { return .warning(L.zh ? "账号已停用" : "Account suspended") }
+        if account.tokenExpired { return .warning(L.zh ? "请在更多菜单中重新授权" : "Reauthorize in More") }
+        if reserve ? !ReserveModelPolicy.isAvailable(account: account) : account.quotaExhausted {
+            return .warning(L.zh ? "额度不足" : "Quota exhausted")
+        }
+        if let failure { return .warning(failure) }
+        return current ? .current : .idle
+    }
+}
+
 /// One org/account row under an email group
 struct AccountRowView: View {
     private var mint: Color { MenuSurface.accent }
@@ -7,6 +73,11 @@ struct AccountRowView: View {
     let accountLabel: String
     let accountDetail: String?
     let rowState: OpenAIAccountRowState
+    var routeTraffic: AccountTraffic? = nil
+    var automatic = false
+    private var traffic: AccountTraffic {
+        routeTraffic ?? .official(account, current: rowState.isNextUseTarget, reserve: false, failure: nil)
+    }
     let isRefreshing: Bool
     let usageDisplayMode: CodexBarUsageDisplayMode
     let defaultManualActivationBehavior: CodexBarOpenAIManualActivationBehavior?
@@ -24,10 +95,7 @@ struct AccountRowView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 7, height: 7)
-                    .accessibilityLabel(self.statusDescription)
+                traffic.indicator
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(self.accountLabel)
@@ -53,31 +121,8 @@ struct AccountRowView: View {
                 }
                 self.planBadge
 
-                if self.rowState.isNextUseTarget {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(self.mint)
-                        .font(MenuSurface.font(size: 11))
-                        .accessibilityLabel(L.zh ? "下次使用的账号" : "Next account to use")
-                }
-
-                if account.tokenExpired {
-                    Button(L.reauth, action: onReauth)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
-                        .font(MenuSurface.font(size: 10, weight: .medium))
-                        .tint(.orange)
-                } else if self.canPerformManualActivation {
-                    Button(
-                        OpenAIAccountPresentation.manualActivationButtonTitle(
-                            defaultBehavior: defaultManualActivationBehavior
-                        )
-                    ) {
-                        onActivate(OpenAIAccountPresentation.primaryManualActivationTrigger)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .font(MenuSurface.font(size: 10, weight: .medium))
-                    .tint(self.mint)
+                traffic.useButton(automatic: automatic, saved: rowState.isNextUseTarget) {
+                    onActivate(OpenAIAccountPresentation.primaryManualActivationTrigger)
                 }
 
                 self.moreActionsMenu
@@ -133,6 +178,7 @@ struct AccountRowView: View {
                 Button(L.refreshUsage, action: onRefresh)
                     .disabled(self.isRefreshing)
             }
+            Button(L.reauth, action: onReauth)
             Button(role: .destructive, action: onDelete) {
                 Label(L.delete, systemImage: "trash")
             }
@@ -187,6 +233,7 @@ struct AccountRowView: View {
                 .disabled(self.isRefreshing)
             }
             Divider()
+            Button(L.reauth, action: onReauth)
             Button(role: .destructive, action: onDelete) {
                 Label(L.delete, systemImage: "trash")
             }
@@ -203,17 +250,7 @@ struct AccountRowView: View {
         .accessibilityLabel(L.zh ? "更多账号操作" : "More account actions")
     }
 
-    private var canPerformManualActivation: Bool {
-        self.account.tokenExpired == false
-            && self.account.isBanned == false
-            && self.showsManualActivationAction
-    }
-
-    private var showsManualActivationAction: Bool {
-        self.rowState.showsManualActivationAction(
-            defaultBehavior: self.defaultManualActivationBehavior
-        )
-    }
+    private var canPerformManualActivation: Bool { !automatic && traffic.allowsSelection(saved: rowState.isNextUseTarget) }
 
     @ViewBuilder
     private var usageSummary: some View {
@@ -256,22 +293,6 @@ struct AccountRowView: View {
         .lineLimit(1)
         .truncationMode(.tail)
         .foregroundColor(planBadgeColor)
-    }
-
-    private var statusDescription: String {
-        if self.account.isBanned { return L.zh ? "账号已停用" : "Account suspended" }
-        if self.account.tokenExpired { return L.zh ? "需要重新授权" : "Reauthorization required" }
-        if self.account.quotaExhausted { return L.zh ? "额度已用尽" : "Quota exhausted" }
-        if self.account.isBelowVisualWarningThreshold() { return L.zh ? "额度较低" : "Quota running low" }
-        return L.zh ? "账号可用" : "Account available"
-    }
-
-    private var statusColor: Color {
-        if account.isBanned { return .red }
-        if account.tokenExpired { return .orange }
-        if account.quotaExhausted { return .orange }
-        if account.isBelowVisualWarningThreshold() { return .yellow }
-        return .green
     }
 
     private var planBadgeColor: Color {

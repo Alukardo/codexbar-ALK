@@ -4,11 +4,15 @@ Keep Codex Desktop context and session history in one shared `~/.codex` pool whi
 
 `codexbar` is a macOS menu bar utility for Codex Desktop users. It is not trying to replace Codex. It narrows in on the part of the workflow where account or provider switching tends to fragment context and session continuity.
 
-Version 2.0.4 adds opt-in continuation after quota resets: confirm the account and chats to watch, then continue the original chat when the server confirms that quota is available. See the [2.0.4 release notes](./docs/releases/2.0.4.md). This version also includes the context settings, usage collection performance, and UI improvements from 2.0.3.
+[Download ALK 2.0.4 Build 86](https://github.com/Alukardo/codexbar-ALK/releases/tag/v2.0.4-86) for Apple Silicon and macOS 13 or later.
+
+Upstream version 2.0.4 adds opt-in continuation after quota resets: confirm the account and chats to watch, then continue the original chat when the server confirms that quota is available. See the [2.0.4 release notes](./docs/releases/2.0.4.md). This version also includes the context settings, usage collection performance, and UI improvements from 2.0.3.
 
 > Switching account or provider should not mean splitting your original Codex session pool into multiple homes.
 
 ## At A Glance
+
+Limits and its reorder view show only tools checked in Settings → AI Tools. Third-party providers remain inside the expanded Codex section and follow the Codex checkbox.
 
 - Keep one shared `~/.codex` instead of creating a separate `CODEX_HOME` per account
 - Manage OpenAI OAuth, OpenAI-compatible providers, and multiple API keys from the menu bar
@@ -49,7 +53,13 @@ Many multi-account workflows isolate each account by creating a separate `CODEX_
 - keep a single `~/.codex`
 - preserve `~/.codex/sessions` and `~/.codex/archived_sessions` as one shared history pool
 - write the active provider / account into `~/.codex/config.toml` and `~/.codex/auth.json`
-- let switching affect only future requests and future sessions
+- keep the original thread IDs and stored provider metadata when resuming OpenAI threads
+
+### ALK routing for older OpenAI threads
+
+You can switch providers while Codex is running. Existing sessions may continue to use the previous provider’s quota. Save your work, keep Codexbar open and restart Codex (or ChatGPT for integrated Codex) to reload the configuration. Restart standalone CLI sessions separately. Check the selected endpoint and recent HTTP observations. The selected provider will receive context and tool results included in subsequent requests.
+
+During third-party use, the built-in OpenAI and managed OAuth IDs use a loopback bridge on 127.0.0.1:1456 for Responses and compact. The bridge constructs a new request with the selected model and provider credentials. It rejects old aggregate paths and redirects, and never retries with an OpenAI account. New native third-party Responses threads still connect directly. Other independent providers and custom profiles retain their own definitions. HTTP observations cover up to 300 recent records since synchronization within five minutes. They do not measure billing or WebSocket traffic.
 
 That is the main value of the app: switching account or provider does not mean splitting the original Codex history pool.
 
@@ -106,7 +116,7 @@ See the [release verification record](./docs/verification/2026-11-03-release-2.0
 
 ## Version Checks and Updates
 
-Fixed clients now scan the GitHub Releases list at runtime and choose the **first installable stable release**. The app still performs a non-blocking check on launch, and the menu bar UI also exposes a manual "Check for Updates" action.
+ALK clients check only [Alukardo/codexbar-ALK releases](https://github.com/Alukardo/codexbar-ALK/releases) and choose the **first installable stable release**. The app still performs a non-blocking check on launch, and the menu bar UI also exposes a manual "Check for Updates" action.
 
 The current boundary is intentionally narrow:
 
@@ -221,8 +231,8 @@ This repository does not bundle any private provider, API key, or personal accou
 ## Build Locally
 
 ```sh
-git clone https://github.com/lizhelang/codexbar.git
-cd codexbar
+git clone https://github.com/Alukardo/codexbar-ALK.git
+cd codexbar-ALK
 open codexbar.xcodeproj
 ```
 

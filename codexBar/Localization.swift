@@ -352,15 +352,11 @@ enum L {
     static var accountUsageModeSwitch: String { zh ? "手动切换" : "Manual Switch" }
     static var accountUsageModeSwitchShort: String { zh ? "切换" : "Switch" }
     static var accountUsageModeSwitchHint: String {
-        zh
-            ? "手动点账号只切换额度视角；Codex 登录状态始终使用下方选择的 OAuth 登录身份。"
-            : "Manual account switching only changes the quota view. Codex stays signed in with the OAuth login identity selected below."
+        zh ? "使用所选官方账号的额度。在额度面板点击「使用」可更换账号。" : "Charge the selected OpenAI account. Choose Use in Limits to switch."
     }
-    static var remoteConnectionAccountTitle: String { zh ? "OAuth 登录身份" : "OAuth Login Identity" }
+    static var remoteConnectionAccountTitle: String { zh ? "固定登录身份" : "Pinned login" }
     static var remoteConnectionAccountHint: String {
-        zh
-            ? "为移动端 / ChatGPT / OAuth 连接选择固定登录身份。它只写入 auth，不决定额度消耗；模型请求目标由下面的“请求目标”决定。"
-            : "Choose the fixed login identity for mobile, ChatGPT, and OAuth-backed connections. Codex writes it to auth only; quota usage is decided by Request Target below."
+        zh ? "可为移动端或 ChatGPT 连接保留一个 OpenAI 登录身份。模型请求仍按额度面板选择的目标发送。GPT Reserve 直接使用所选官方账号。" : "Optionally keep an OpenAI login for mobile or ChatGPT. Requests follow the selection in Limits. GPT Reserve uses the selected official account directly."
     }
     static var remoteConnectionAccountDisabled: String { zh ? "不固定 OAuth 身份" : "Do Not Pin OAuth Identity" }
     static var remoteConnectionAccountEmpty: String {

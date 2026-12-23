@@ -135,6 +135,16 @@ struct OpenRouterModelCatalogService: OpenRouterModelCatalogFetching {
     }
 }
 
+// Only identifiers are saved. Never persist OAuth credentials, keys or request URLs here.
+struct DesktopRouteSnapshot: Codable, Equatable {
+    let providerID: String
+    let accountID: String
+    let pool: Bool
+    var processes: Set<pid_t>
+    static let reminderKey = "codexbar.remindAfterRouteSwitch"
+    static var file: URL { CodexPaths.codexBarRoot.appendingPathComponent("pending-desktop-route.json") }
+}
+
 final class TokenStore: ObservableObject {
     typealias LocalCostRefreshWorker = (
         LocalCostRefreshStrength,
@@ -143,6 +153,114 @@ final class TokenStore: ObservableObject {
     ) -> LocalCostRefreshOutcome
 
     static let shared = TokenStore()
+    private let requireDesktopExit: Bool
+
+    var resolvedRoute: ResolvedCodexRoute? { try? CodexRouteResolver.resolve(config: self.config) }
+    @Published private(set) var routeIssue: String?
+    @Published private(set) var routeChangedAt = Date()
+
+    var isRouteListenerReady: Bool { self.openAIAccountGatewayService.isRouteListenerReady }
+    @Published private(set) var pendingDesktopRoute: DesktopRouteSnapshot?
+
+    private func setPendingRoute(_ value: DesktopRouteSnapshot?) {
+        guard value != pendingDesktopRoute else { return }
+        pendingDesktopRoute = value
+        do {
+            if let value {
+                try CodexPaths.writeSecureFile(JSONEncoder().encode(value), to: DesktopRouteSnapshot.file)
+            } else if FileManager.default.fileExists(atPath: DesktopRouteSnapshot.file.path) {
+                try FileManager.default.removeItem(at: DesktopRouteSnapshot.file)
+            }
+        } catch {
+            routeIssue = L.zh ? "无法保存重启提醒，请重启 Codex 刷新状态。" : "Could not save reminder. Restart Codex to refresh."
+        }
+    }
+
+    // A lease keeps already connected clients alive. It is not a new manual selection.
+    @Published private(set) var legacyPoolActive = false
+
+    private func reconciledDesktopRoute(_ snapshot: DesktopRouteSnapshot?, running: Set<pid_t>) -> DesktopRouteSnapshot? {
+        guard var snapshot else { return nil }
+        snapshot.processes.formIntersection(running)
+        if !running.isEmpty && snapshot.processes.isEmpty { return nil }
+        if let route = resolvedRoute, snapshot.providerID == route.targetProvider.id {
+            let pool = route.mode == .aggregateGateway && route.routesOpenAITargetThroughGateway
+            if snapshot.pool == pool && (pool || snapshot.accountID == route.targetAccount.id) { return nil }
+        }
+        return snapshot
+    }
+
+    @Published private(set) var routeFileMismatch = false
+
+    func verifySavedRoute() {
+        guard let sync = syncService as? CodexSyncService, let route = resolvedRoute else { return }
+        let mismatch = !sync.matchesRoute(route, config: config)
+        if routeFileMismatch != mismatch { routeFileMismatch = mismatch }
+    }
+
+    func refreshDesktopRoute() {
+        if !aggregateGatewayLeaseProcessIDs.isEmpty && refreshAggregateGatewayLeaseState() {
+            pushPublishedState()
+        }
+        guard let pending = pendingDesktopRoute else { return }
+        let next = reconciledDesktopRoute(pending, running: codexRunningProcessIDs())
+        setPendingRoute(next)
+        if next == nil { routeChangedAt = Date() }
+    }
+
+    private func desktopSnapshot(before previous: CodexBarConfig) -> DesktopRouteSnapshot? {
+        guard requireDesktopExit else { return nil }
+        let running = codexRunningProcessIDs()
+        // Resolve against the original running client before considering the intermediate
+        // saved selection. Returning to the original must not create a reverse transition.
+        if let pending = pendingDesktopRoute,
+           running.isEmpty || !pending.processes.isDisjoint(with: running) {
+            return reconciledDesktopRoute(pending, running: running)
+        }
+        guard !running.isEmpty, let old = try? CodexRouteResolver.resolve(config: previous),
+              let next = resolvedRoute else { return nil }
+        let pool = old.mode == .aggregateGateway && old.routesOpenAITargetThroughGateway
+        let original = DesktopRouteSnapshot(providerID: old.targetProvider.id,
+                                             accountID: pool ? (aggregateRoutedAccountID ?? "") : old.targetAccount.id,
+                                             pool: pool, processes: running)
+        guard old.targetProvider.id != next.targetProvider.id || old.targetAccount.id != next.targetAccount.id ||
+                old.mode != next.mode else { return nil }
+        return reconciledDesktopRoute(original, running: running)
+    }
+
+    func isSavedTarget(providerID: String?, accountID: String) -> Bool {
+        guard let route = resolvedRoute else { return false }
+        return providerID == route.targetProvider.id && accountID == route.targetAccount.id
+    }
+
+    // Keep the exit guard for destructive provider removal and credential/endpoint edits.
+    private func checkTransition(from previous: CodexBarConfig, to updated: CodexBarConfig) throws {
+        let old = try? CodexRouteResolver.resolve(config: previous)
+        let next = try? CodexRouteResolver.resolve(config: updated)
+        guard [old, next].compactMap({ $0 }).contains(where: { $0.targetProvider.kind != .openAIOAuth }) else { return }
+        let changed = old?.targetProvider.id != next?.targetProvider.id ||
+            old?.targetAccount.id != next?.targetAccount.id ||
+            old?.targetProvider.baseURL != next?.targetProvider.baseURL ||
+            old?.targetProvider.wireAPI != next?.targetProvider.wireAPI ||
+            old?.targetAccount.apiKey != next?.targetAccount.apiKey
+        if changed && self.requireDesktopExit && !self.codexRunningProcessIDs().isEmpty {
+            throw TokenStoreError.desktopStillRunning
+        }
+    }
+
+    private func commitRoute(from previous: CodexBarConfig, sync: Bool = true) throws {
+        do {
+            let pending = desktopSnapshot(before: previous)
+            try self.persist(syncCodex: sync, previousMode: previous.openAI.accountUsageMode)
+            setPendingRoute(pending)
+            refreshDesktopRoute()
+        } catch {
+            self.config = previous
+            verifySavedRoute()
+            refreshDesktopRoute()
+            throw error
+        }
+    }
 
     @Published var accounts: [TokenAccount] = []
     @Published private(set) var config: CodexBarConfig
@@ -186,6 +304,7 @@ final class TokenStore: ObservableObject {
     private var lastPublishedOpenRouterSelected = false
 
     init(
+        requireDesktopExit: Bool = true,
         configStore: CodexBarConfigStore = CodexBarConfigStore(),
         syncService: any CodexSynchronizing = CodexSyncService(),
         costSummaryService: LocalCostSummaryService = LocalCostSummaryService(),
@@ -206,6 +325,7 @@ final class TokenStore: ObservableObject {
             CodexServiceTierCatalog.load()
         }
     ) {
+        self.requireDesktopExit = requireDesktopExit
         self.configStore = configStore
         self.loadServiceTierCatalog = loadServiceTierCatalog
         self.syncService = syncService
@@ -263,7 +383,18 @@ final class TokenStore: ObservableObject {
         self.localCostSummary = self.loadCachedLocalCostSummary()
         self.refreshLocalCostSummaryIfNeeded()
         self.seedSwitchJournalIfNeeded()
-        try? self.syncService.synchronize(config: self.config)
+        if self.resolvedRoute != nil {
+            do {
+                try self.syncService.synchronize(config: self.config)
+                if requireDesktopExit, let data = try? Data(contentsOf: DesktopRouteSnapshot.file),
+                   let saved = try? JSONDecoder().decode(DesktopRouteSnapshot.self, from: data) {
+                    pendingDesktopRoute = saved
+                    refreshDesktopRoute()
+                }
+            } catch { self.routeIssue = "配置同步失败：" + error.localizedDescription }
+        } else if self.config.active.providerId != nil || self.config.openAI.hybridTargetSelection != nil {
+            self.routeIssue = "无法解析请求目标，请检查供应商和账号。"
+        }
     }
 
     var customProviders: [CodexBarProvider] {
@@ -323,6 +454,8 @@ final class TokenStore: ObservableObject {
                 try? self.syncService.synchronize(config: loaded)
             }
             self.publishState()
+            self.verifySavedRoute()
+            self.refreshDesktopRoute()
             let cachedLocalCostSummary = self.loadCachedLocalCostSummary()
             if self.shouldAdoptCachedLocalCostSummary(cachedLocalCostSummary) {
                 self.localCostSummary = cachedLocalCostSummary
@@ -373,6 +506,7 @@ final class TokenStore: ObservableObject {
         forced: Bool = false,
         protectedByManualGrace: Bool = false
     ) throws {
+        if (automatic || reason.isAutomatic), self.resolvedRoute?.targetProvider.kind != .openAIOAuth { throw TokenStoreError.invalidInput }
         let previousAccountID = self.activeAccount()?.accountId
         // auth.json 属于当前实际登录身份；Reserve 和固定 OAuth 身份可能与基础账号不同。
         // 必须在改路由前吸收其轮换凭据。
@@ -386,11 +520,21 @@ final class TokenStore: ObservableObject {
         }
         let previousConfig = self.config
         _ = try self.config.activateOAuthAccount(accountID: account.accountId)
+        if !automatic {
+            self.config.setOpenAIAccountUsageMode(.switchAccount)
+            self.config.captureSwitchModeSelection()
+            self.config.setHybridTargetSelection(nil)
+        }
         do {
-            try self.persist(syncCodex: true, reconcileActiveAuth: false)
+            let pending = desktopSnapshot(before: previousConfig)
+            try self.persist(syncCodex: true, reconcileActiveAuth: false, previousMode: previousConfig.openAI.accountUsageMode)
+            setPendingRoute(pending)
+            refreshDesktopRoute()
         } catch {
             self.config = previousConfig
             try? self.configStore.save(previousConfig)
+            self.verifySavedRoute()
+            self.refreshDesktopRoute()
             self.publishState()
             throw error
         }
@@ -407,7 +551,63 @@ final class TokenStore: ObservableObject {
         self.accounts.first(where: { $0.isActive })
     }
 
+    private func selectActiveThirdParty() {
+        self.config.setOpenAIAccountUsageMode(.switchAccount)
+        self.config.setHybridTargetSelection(nil)
+        self.config.captureSwitchModeSelection()
+    }
+
+    var isOfficialPoolSelected: Bool {
+        guard let route = resolvedRoute else { return false }
+        return route.targetProvider.kind == .openAIOAuth && route.mode == .aggregateGateway
+    }
+
+    var gatewayTraffic: GatewayTraffic { openAIAccountGatewayService.trafficSnapshot() }
+
+    func setOfficialPoolEnabled(_ enabled: Bool) throws {
+        refreshDesktopRoute()
+        let alreadyEnabled = isOfficialPoolSelected && resolvedRoute?.routesOpenAITargetThroughGateway == true
+        guard enabled != alreadyEnabled else { return }
+        let previous = config
+        var proposed = previous
+        proposed.setHybridTargetSelection(nil)
+        if enabled {
+            guard let preferred = previous.oauthProvider()?.activeAccount else { throw TokenStoreError.accountNotFound }
+            // Legacy explicit selections may differ from config.active.
+            if let manual = resolvedRoute {
+                proposed.openAI.switchModeSelection = CodexBarActiveSelection(
+                    providerId: manual.targetProvider.id, accountId: manual.targetAccount.id)
+            } else {
+                proposed.captureSwitchModeSelection()
+            }
+            _ = try proposed.activateOAuthAccount(accountID: preferred.id)
+            proposed.setOpenAIAccountUsageMode(.aggregateGateway)
+        } else {
+            proposed.setOpenAIAccountUsageMode(.switchAccount)
+            if let saved = previous.openAI.switchModeSelection {
+                guard let index = proposed.providers.firstIndex(where: { $0.id == saved.providerId && $0.enabled }),
+                      let id = saved.accountId,
+                      proposed.providers[index].accounts.contains(where: { $0.id == id }) else {
+                    throw TokenStoreError.manualTargetMissing
+                }
+                proposed.providers[index].activeAccountId = id
+                proposed.active = saved
+            } else if let preferred = previous.oauthProvider()?.activeAccount {
+                _ = try proposed.activateOAuthAccount(accountID: preferred.id)
+            }
+            proposed.captureSwitchModeSelection()
+        }
+        let route = try CodexRouteResolver.resolve(config: proposed)
+        if enabled && !route.routesOpenAITargetThroughGateway {
+            throw TokenStoreError.reservePoolUnavailable
+        }
+        self.config = proposed
+        try self.commitRoute(from: previous)
+        try self.appendSwitchJournal(previousAccountID: previous.active.accountId)
+    }
+
     func activateCustomProvider(providerID: String, accountID: String) throws {
+        let previous = self.config
         let previousAccountID = self.config.active.accountId
         guard var provider = self.config.providers.first(where: { $0.id == providerID && $0.kind == .openAICompatible }) else {
             throw TokenStoreError.providerNotFound
@@ -421,14 +621,17 @@ final class TokenStore: ObservableObject {
         self.config.active.providerId = provider.id
         self.config.active.accountId = accountID
 
-        try self.persist(syncCodex: true)
+        self.selectActiveThirdParty()
+        try self.commitRoute(from: previous)
         try self.appendSwitchJournal(previousAccountID: previousAccountID)
     }
 
     func activateOpenRouterProvider(accountID: String) throws {
+        let previous = self.config
         let previousAccountID = self.config.active.accountId
         _ = try self.config.activateOpenRouterAccount(accountID: accountID)
-        try self.persist(syncCodex: true)
+        self.selectActiveThirdParty()
+        try self.commitRoute(from: previous)
         try self.appendSwitchJournal(previousAccountID: previousAccountID)
     }
 
@@ -444,7 +647,7 @@ final class TokenStore: ObservableObject {
         )
     }
 
-    /// Add (or replace) an OpenAI-compatible provider, optionally routing it through the
+    /// Add a new OpenAI-compatible provider, optionally routing it through the
     /// local chat/completions translation gateway and seeding a preset model catalog.
     func addCompatibleProvider(
         label: String,
@@ -456,6 +659,7 @@ final class TokenStore: ObservableObject {
         model: String?,
         modelCatalog: [CodexBarOpenRouterModel] = []
     ) throws {
+        let previous = self.config
         let previousAccountID = self.config.active.accountId
         let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -472,7 +676,14 @@ final class TokenStore: ObservableObject {
             throw TokenStoreError.invalidInput
         }
 
-        let providerID = self.slug(from: trimmedLabel)
+        // Names can collide after normalization, or after an existing site is renamed.
+        let stem = self.slug(from: trimmedLabel)
+        var providerID = stem
+        var suffix = 2
+        while self.config.providers.contains(where: { $0.id == providerID }) {
+            providerID = "\(stem)-\(suffix)"
+            suffix += 1
+        }
         let account = CodexBarProviderAccount(
             kind: .apiKey,
             label: trimmedAccountLabel.isEmpty ? "Default" : trimmedAccountLabel,
@@ -495,12 +706,12 @@ final class TokenStore: ObservableObject {
             accounts: [account]
         )
 
-        self.config.providers.removeAll { $0.id == provider.id }
         self.config.providers.append(provider)
         self.config.active.providerId = provider.id
         self.config.active.accountId = account.id
 
-        try self.persist(syncCodex: true)
+        self.selectActiveThirdParty()
+        try self.commitRoute(from: previous)
         try self.appendSwitchJournal(previousAccountID: previousAccountID)
     }
 
@@ -529,6 +740,59 @@ final class TokenStore: ObservableObject {
         if updatedConfig.providers[index].pinnedModelIDs.contains(proposal.modelID) == false {
             updatedConfig.providers[index].pinnedModelIDs.append(proposal.modelID)
         }
+        try self.saveProviderEdit(updatedConfig, providerID: providerID)
+    }
+
+    func editProvider(_ original: CodexBarProvider, label: String, baseURL: String,
+                      wireAPI: CodexBarWireAPI, model: String) throws {
+        guard original.kind == .openAICompatible,
+              let index = config.providers.firstIndex(of: original) else {
+            throw TokenStoreError.providerNotFound
+        }
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelID = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, wireAPI != .chat || !modelID.isEmpty,
+              let url = URLComponents(string: address),
+              ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+              url.host?.isEmpty == false, url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil else { throw TokenStoreError.invalidInput }
+        var provider = original
+        provider.label = name
+        provider.baseURL = address
+        provider.wireAPI = wireAPI
+        if original.baseURL != address {
+            provider.presetID = nil
+            provider.cachedModelCatalog = []
+            provider.modelCatalogFetchedAt = nil
+            provider.pinnedModelIDs = []
+        }
+        if modelID != (original.selectedModelID ?? original.defaultModel ?? "") {
+            provider.defaultModel = modelID.isEmpty ? nil : modelID
+            provider.selectedModelID = provider.defaultModel
+        }
+        var updated = config
+        updated.providers[index] = provider
+        try saveProviderEdit(updated, providerID: original.id)
+    }
+
+    func editProviderAccount(_ original: CodexBarProvider, accountID: String,
+                             label: String, replacementKey: String) throws {
+        guard original.kind != .openAIOAuth,
+              let index = config.providers.firstIndex(of: original),
+              let account = original.accounts.firstIndex(where: { $0.id == accountID && $0.kind == .apiKey })
+        else { throw TokenStoreError.providerNotFound }
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = replacementKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw TokenStoreError.invalidInput }
+        var updated = config
+        updated.providers[index].accounts[account].label = name
+        if !key.isEmpty { updated.providers[index].accounts[account].apiKey = key }
+        try saveProviderEdit(updated, providerID: original.id)
+    }
+
+    private func saveProviderEdit(_ proposed: CodexBarConfig, providerID: String) throws {
+        var updatedConfig = proposed
         if let route = try? CodexRouteResolver.resolve(config: updatedConfig),
            route.authAccount.kind == .oauthTokens {
             updatedConfig = self.configStore.reconcileAuthJSON(
@@ -537,7 +801,8 @@ final class TokenStore: ObservableObject {
         }
 
         // Publish only after both persisted files agree. A failed sync must not leave
-        // the saved provider on Responses while the running gateway still uses Chat.
+        // the saved provider inconsistent with the running gateway.
+        try self.checkTransition(from: self.config, to: updatedConfig)
         let previousData = try Data(contentsOf: CodexPaths.barConfigURL)
         do {
             try self.configStore.save(updatedConfig)
@@ -553,7 +818,10 @@ final class TokenStore: ObservableObject {
             throw error
         }
         self.config = updatedConfig
+        self.routeChangedAt = Date()
         self.publishState()
+        self.verifySavedRoute()
+        self.refreshDesktopRoute()
     }
 
     func addOpenRouterProvider(
@@ -819,10 +1087,7 @@ final class TokenStore: ObservableObject {
         let previousMode = self.config.openAI.accountUsageMode
         guard previousMode != mode else { return }
 
-        self.captureAggregateGatewayLeasesIfNeeded(
-            previousMode: previousMode,
-            newMode: mode
-        )
+        let previous = self.config
         if previousMode == .switchAccount, mode != .switchAccount {
             self.config.captureSwitchModeSelection()
         }
@@ -835,10 +1100,11 @@ final class TokenStore: ObservableObject {
             self.config.restoreSwitchModeSelectionIfAvailable()
         }
 
-        try self.persist(
-            syncCodex: mode == .aggregateGateway ||
-                self.config.active.providerId == self.oauthProvider()?.id
-        )
+        let changed = self.resolvedRoute?.targetProvider.id != (try? CodexRouteResolver.resolve(config: previous))?.targetProvider.id
+        try self.commitRoute(from: previous, sync: mode == .aggregateGateway ||
+            self.config.active.providerId == self.oauthProvider()?.id ||
+            changed)
+        if changed { try self.appendSwitchJournal(previousAccountID: previous.active.accountId) }
     }
 
     func restoreOpenAIAccountUsageMode(
@@ -1087,6 +1353,7 @@ final class TokenStore: ObservableObject {
     func saveSettings(_ requests: SettingsSaveRequests) throws {
         guard requests.isEmpty == false else { return }
 
+        let previous = self.config
         let previousUsageMode = self.config.openAI.accountUsageMode
         let previousWebSocketSupportOverride = self.config.openAI.webSocketSupportOverride
         let previousRemoteConnectionAccountID = self.config.openAI.remoteConnectionAccountID
@@ -1103,7 +1370,10 @@ final class TokenStore: ObservableObject {
             previousHybridTargetSelection: previousHybridTargetSelection,
             updatedConfig: updatedConfig
         )
-        try self.persist(syncCodex: shouldSyncCodex)
+        let targetChanged = previousHybridTargetSelection != self.config.openAI.hybridTargetSelection ||
+            (try? CodexRouteResolver.resolve(config: previous))?.targetProvider.id != self.resolvedRoute?.targetProvider.id
+        try self.commitRoute(from: previous, sync: shouldSyncCodex || targetChanged)
+        if targetChanged { try self.appendSwitchJournal(previousAccountID: previous.active.accountId) }
         self.historicalModels = Self.mergedHistoricalModels(
             preferredHistoricalModels: self.historicalModels,
             fallbackHistoricalModels: Array(self.config.modelPricing.keys)
@@ -1259,14 +1529,27 @@ final class TokenStore: ObservableObject {
         return route.authAccount.id
     }
 
-    private func persist(syncCodex: Bool, reconcileActiveAuth: Bool = true) throws {
+    private func persist(syncCodex: Bool, reconcileActiveAuth: Bool = true,
+                         previousMode: CodexBarOpenAIAccountUsageMode? = nil) throws {
         if syncCodex, reconcileActiveAuth,
            let authAccountID = self.currentOAuthAuthAccountID {
             _ = self.absorbNewerAuthJSONIfNeeded(accountID: authAccountID)
         }
+        let before = syncCodex ? try? Data(contentsOf: CodexPaths.barConfigURL) : nil
         try self.configStore.save(self.config)
         if syncCodex {
-            try self.syncService.synchronize(config: self.config)
+            do {
+                try self.syncService.synchronize(config: self.config)
+                self.routeChangedAt = Date()
+                self.routeIssue = nil
+            } catch {
+                if let before { try CodexPaths.writeSecureFile(before, to: CodexPaths.barConfigURL) }
+                throw error
+            }
+        }
+        if syncCodex { verifySavedRoute() }
+        if let previousMode, previousMode != self.config.openAI.accountUsageMode {
+            self.captureAggregateGatewayLeasesIfNeeded(previousMode: previousMode, newMode: self.config.openAI.accountUsageMode)
         }
         self.publishState()
     }
@@ -1279,15 +1562,21 @@ final class TokenStore: ObservableObject {
     }
 
     private func persistProviderRemoval(previousConfig: CodexBarConfig, syncCodex: Bool) throws {
+        let previous = try? CodexRouteResolver.resolve(config: previousConfig)
+        let changed = previous?.targetProvider.id != self.resolvedRoute?.targetProvider.id ||
+            previous?.targetAccount.id != self.resolvedRoute?.targetAccount.id
         do {
-            try self.persistProviderChanges(syncCodex: syncCodex)
-        } catch CodexSyncError.unsafeOpenAIFallback {
-            // Codex 的 auth.json 不可信时，删除最后一个 provider 必须连 Codexbar 配置一起撤销。
+            try self.checkTransition(from: previousConfig, to: self.config)
+            try self.persistProviderChanges(syncCodex: syncCodex || (changed && self.resolvedRoute != nil))
+        } catch {
             self.config = previousConfig
             defer { self.publishState() }
             try self.configStore.save(previousConfig)
-            throw CodexSyncError.unsafeOpenAIFallback
+            throw error
         }
+        verifySavedRoute()
+        refreshDesktopRoute()
+        if changed { try self.appendSwitchJournal(previousAccountID: previous?.targetAccount.id) }
     }
 
     private func persistIgnoringErrors(syncCodex: Bool, reconcileActiveAuth: Bool = true) {
@@ -1321,8 +1610,18 @@ final class TokenStore: ObservableObject {
     private func pushPublishedState() {
         self.accounts = self.config.oauthTokenAccounts()
         let publishedGatewayMode = self.publishedOpenAIGatewayMode
+        let route = self.resolvedRoute
+        let legacy: LegacyThreadRoute?
+        if let route, route.targetProvider.kind != .openAIOAuth {
+            do { legacy = try LegacyThreadRoute(route) }
+            catch {
+                legacy = nil
+                self.routeIssue = "旧线程路由不可用：" + error.localizedDescription
+            }
+        } else { legacy = nil }
+        self.openAIAccountGatewayService.setLegacyRoute(legacy)
         self.openAIAccountGatewayService.updateState(
-            accounts: self.accounts,
+            accounts: route?.targetProvider.kind == .openAIOAuth ? self.accounts : [],
             quotaSortSettings: self.config.openAI.quotaSort,
             accountUsageMode: publishedGatewayMode,
             reserveActiveAccountQuota: self.config.openAI.reserveActiveAccountQuota,
@@ -1342,6 +1641,9 @@ final class TokenStore: ObservableObject {
         self.reconcileOpenRouterGatewayLifecycle()
         self.reconcileChatCompletionsGatewayLifecycle()
         self.aggregateRoutedAccountID = self.openAIAccountGatewayService.currentRoutedAccountID()
+        let leased = !aggregateGatewayLeaseProcessIDs.isEmpty && route?.targetProvider.kind == .openAIOAuth &&
+            config.openAI.accountUsageMode != .aggregateGateway
+        if legacyPoolActive != leased { legacyPoolActive = leased }
         self.lastPublishedOpenRouterSelected = self.openRouterIsCurrentRequestTarget
     }
 
@@ -1368,7 +1670,8 @@ final class TokenStore: ObservableObject {
     }
 
     private var shouldRunOpenAIAccountGatewayListener: Bool {
-        self.publishedOpenAIGatewayMode == .aggregateGateway ||
+        if let route = self.resolvedRoute, route.targetProvider.kind != .openAIOAuth { return true }
+        return self.publishedOpenAIGatewayMode == .aggregateGateway ||
             (self.config.openAI.remoteConnectionAccountID != nil && self.openAIIsCurrentRequestTarget)
     }
 
@@ -1877,8 +2180,8 @@ final class TokenStore: ObservableObject {
         protectedByManualGrace: Bool = false
     ) throws {
         try self.switchJournalStore.appendActivation(
-            providerID: self.config.active.providerId,
-            accountID: self.config.active.accountId,
+            providerID: self.resolvedRoute?.targetProvider.id,
+            accountID: self.resolvedRoute?.targetAccount.id,
             previousAccountID: previousAccountID,
             reason: reason,
             automatic: automatic,
@@ -1989,6 +2292,7 @@ final class TokenStore: ObservableObject {
             options: .regularExpression
         ).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         let resolved = slug.isEmpty ? "provider-\(UUID().uuidString.lowercased())" : slug
+        if resolved == "openai-oauth" { return "openai-oauth-custom" }
         if resolved == "openrouter" {
             return "openrouter-custom"
         }
@@ -2041,13 +2345,22 @@ extension TokenStore {
 }
 
 enum TokenStoreError: LocalizedError {
+    case reservePoolUnavailable
+    case manualTargetMissing
     case accountNotFound
     case providerNotFound
     case invalidInput
     case reserveUnavailable
+    case desktopStillRunning
 
     var errorDescription: String? {
         switch self {
+        case .manualTargetMissing:
+            return L.zh ? "原手动账号已移除或停用。请恢复账号后重试。" : "The previous manual account is unavailable. Restore it before retrying."
+        case .reservePoolUnavailable:
+            return L.zh ? "GPT Reserve 只支持指定官方账号。请先选择常规模型。" : "Choose a regular model first. GPT Reserve requires a specific account."
+        case .desktopStillRunning:
+            return "切换尚未执行。请先保存任务并完全退出 Codex 桌面端、结束旧 CLI，再切换和恢复原线程。旧客户端不会自动换线路。"
         case .accountNotFound: return "未找到账号"
         case .providerNotFound: return "未找到 provider"
         case .invalidInput: return "输入无效"

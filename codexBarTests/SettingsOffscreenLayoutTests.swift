@@ -485,7 +485,8 @@ final class SettingsOffscreenLayoutTests: CodexBarTestCase {
         }
         try self.render(host: host, window: window, size: size, to: output.appendingPathComponent("management-quota-bottom.png"))
         if identifiers.contains(where: { $0.hasPrefix("codexbar.management.tool.") }) {
-            for client in ToolUsageClient.connectionClients {
+            XCTAssertFalse(identifiers.contains("codexbar.management.tool.openCode"))
+            for client in ToolUsageClient.connectionClients where client != .openCode {
                 XCTAssertTrue(identifiers.contains("codexbar.management.tool.\(client.rawValue)"), client.displayName)
                 XCTAssertTrue(identifiers.contains("codexbar.management.\(client.rawValue).header"), client.displayName)
                 XCTAssertTrue(identifiers.contains("codexbar.management.\(client.rawValue).actions"), client.displayName)
@@ -547,6 +548,53 @@ final class SettingsOffscreenLayoutTests: CodexBarTestCase {
         XCTAssertFalse(tools.isRefreshing)
         XCTAssertFalse(tools.isRefreshingQuotas)
         XCTAssertFalse(FileManager.default.fileExists(atPath: CodexPaths.authURL.path))
+    }
+
+    func testLimitsHidesUncheckedToolsAndKeepsProvidersInsideCodex() throws {
+        let suite = "codexbar.limits-layout." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = ApplicationPreferencesStore(defaults: defaults)
+        prefs.update {
+            $0.disabledTools = ApplicationPreferences.allTools.filter { $0 != "codex" }
+            $0.collapsedManagementTools = []
+            $0.preferredMenuHeight = 640
+        }
+        let store = try self.makeManagementStore()
+        try store.addOpenRouterProvider(apiKey: "fixture-only", selectedModelID: "vendor/model")
+        let sync = DeviceUsageSyncService(storageURL: CodexPaths.realHome.appendingPathComponent("sync"), startConfiguredMode: false)
+        let view = MenuBarView(toolUsageStore: try self.makeManagementToolStore(), preferencesStore: prefs,
+                               deviceSync: sync, initialPage: .limits)
+            .environmentObject(store).environmentObject(OAuthManager())
+            .environmentObject(UpdateCoordinator()).defaultAppStorage(defaults)
+        let host = NSHostingView(rootView: view)
+        let size = CGSize(width: 360, height: 640)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        let output = URL(fileURLWithPath: "/private/tmp/codexbar-settings-layout", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        func snapshot(_ name: String) throws -> String {
+            try self.render(host: host, window: window, size: size, to: output.appendingPathComponent(name + ".png"))
+            return try self.recognizedTexts(in: host).map(\.text).joined(separator: " ").lowercased()
+        }
+        let shown = try snapshot("limits-codex-only")
+        XCTAssertTrue(shown.contains("中转站") || shown.contains("third-party"), shown)
+        for tool in ["claude", "opencode", "grok", "deepseek", "antigravity"] {
+            XCTAssertFalse(shown.contains(tool), tool)
+        }
+        prefs.toggleManagementToolCollapsed("codex")
+        let collapsed = try snapshot("limits-codex-collapsed")
+        XCTAssertFalse(collapsed.contains("中转站") || collapsed.contains("third-party"))
+        prefs.toggleManagementToolCollapsed("codex")
+        prefs.update { $0.disabledTools = ApplicationPreferences.allTools }
+        let hidden = try snapshot("limits-no-tools")
+        XCTAssertFalse(hidden.contains("中转站") || hidden.contains("third-party"))
+        XCTAssertTrue(self.routeControls(in: host).isEmpty)
+        prefs.update { $0.disabledTools.removeAll { $0 == "codex" } }
+        let restored = try snapshot("limits-codex-restored")
+        XCTAssertTrue(restored.contains("中转站") || restored.contains("third-party"), restored)
     }
 
     func testManagementSectionsFoldAndReorderThroughNativeWindowEvents() throws {
@@ -614,7 +662,7 @@ final class SettingsOffscreenLayoutTests: CodexBarTestCase {
 
         // 每个软件使用同一个标题折叠交互，不得再从标题创建账号管理窗口。
         let originalWindows = Set(NSApplication.shared.windows.map(ObjectIdentifier.init))
-        for client in ToolUsageClient.connectionClients {
+        for client in ToolUsageClient.connectionClients where client != .openCode {
             preferences.update { $0.toolOrder = [client.rawValue] + initialOrder.filter { $0 != client.rawValue } }
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             self.scroll(try XCTUnwrap(self.nativeScrollViews(in: host).first), to: 0)
@@ -672,7 +720,7 @@ final class SettingsOffscreenLayoutTests: CodexBarTestCase {
         let sortingTexts = try self.recognizedTexts(in: recreatedHost)
         try sortingTexts.map(\.text).joined(separator: "\n")
             .write(to: output.appendingPathComponent("management-sections-reordering-ocr.txt"), atomically: true, encoding: .utf8)
-        XCTAssertEqual(self.managementHeaderOrder(texts: sortingTexts), initialOrder, "排序模式应展示所有六个软件，包含已暂停软件与 Antigravity")
+        XCTAssertEqual(self.managementHeaderOrder(texts: sortingTexts), initialOrder.filter { $0 != "openCode" }, "排序时也只展示已勾选的项目")
         var evidence = ["collapsed → expanded → collapsed route controls = 4; summary includes current account and remaining quota",
                         "restored collapse = all six software sections"]
 
@@ -691,7 +739,7 @@ final class SettingsOffscreenLayoutTests: CodexBarTestCase {
             XCTAssertEqual(ApplicationPreferencesStore(defaults: defaults).preferences.toolOrder, expected, "排序应写入隔离偏好存储")
             try self.render(host: recreatedHost, window: recreatedWindow, size: size, to: output.appendingPathComponent("management-sections-move-\(direction).png"))
             let observedOrder = self.managementHeaderOrder(texts: try self.recognizedTexts(in: recreatedHost))
-            XCTAssertEqual(observedOrder, expected, "标题的实际渲染顺序应同步更新")
+            XCTAssertEqual(observedOrder, expected.filter { $0 != "openCode" }, "标题的实际渲染顺序应同步更新")
             evidence.append("cursor \(direction): " + observedOrder.joined(separator: ", "))
         }
         let doneText = try XCTUnwrap(self.recognizedTexts(in: recreatedHost).first {
@@ -1157,7 +1205,8 @@ final class SettingsOffscreenLayoutTests: CodexBarTestCase {
             host.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             let texts = try self.recognizedTexts(in: host, topRange: 108...150)
-            hero = texts.max(by: { $0.bounds.height < $1.bounds.height })?.text ?? ""
+            // Vision 可能把千位分隔符两侧识别成多个相邻文本块。
+            hero = texts.sorted { $0.bounds.minX < $1.bounds.minX }.map(\.text).joined()
             if hero.filter(\.isNumber) == expectedDigits { return hero }
         } while Date() < deadline
         return hero

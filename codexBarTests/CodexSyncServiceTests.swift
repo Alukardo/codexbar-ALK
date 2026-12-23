@@ -433,7 +433,7 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         let tomlText = try String(contentsOf: CodexPaths.configTomlURL, encoding: .utf8)
         XCTAssertTrue(tomlText.contains(#"model_provider = "codexbar.deepseek""#))
         XCTAssertTrue(tomlText.contains(#"base_url = "http://127.0.0.1:1458/v1""#))
-        XCTAssertFalse(tomlText.contains("openai_base_url"))
+        XCTAssertTrue(tomlText.contains(#"openai_base_url = "http://127.0.0.1:1456/alk/"#))
         XCTAssertFalse(FileManager.default.fileExists(atPath: CodexPaths.authURL.path))
         XCTAssertFalse(tomlText.contains("api.deepseek.com"))
         XCTAssertTrue(tomlText.contains(#"model = "deepseek-chat""#))
@@ -468,8 +468,8 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         XCTAssertTrue(tomlText.contains(#"model_provider = "codexbar.direct""#))
         XCTAssertTrue(tomlText.contains(#"[model_providers."codexbar.direct"]"#))
         XCTAssertTrue(tomlText.contains(#"base_url = "https://api.direct.invalid/v1""#))
-        XCTAssertFalse(tomlText.contains("openai_base_url"))
-        XCTAssertFalse(tomlText.contains("127.0.0.1"))
+        XCTAssertTrue(tomlText.contains(#"openai_base_url = "http://127.0.0.1:1456/alk/"#))
+        XCTAssertFalse(tomlText.components(separatedBy: #"[model_providers."codexbar.direct"]"#).last!.contains("127.0.0.1"))
     }
 
     func testRouteResolverSwitchModeUsesFixedOAuthIdentityAndRequestTarget() throws {
@@ -583,10 +583,10 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         XCTAssertTrue(tomlText.contains(#"model_provider = "codexbar.relay-provider""#))
         XCTAssertTrue(tomlText.contains(#"[model_providers."codexbar.relay-provider"]"#))
         XCTAssertTrue(tomlText.contains(#"wire_api = "responses""#))
-        XCTAssertTrue(tomlText.contains("requires_openai_auth = true"))
+        XCTAssertFalse(tomlText.contains("requires_openai_auth = true"))
         XCTAssertTrue(tomlText.contains(#"base_url = "https://relay.example.com/v1""#))
         XCTAssertTrue(tomlText.contains(#"experimental_bearer_token = "sk-relay-secret""#))
-        XCTAssertFalse(tomlText.contains("openai_base_url ="))
+        XCTAssertTrue(tomlText.contains(#"openai_base_url = "http://127.0.0.1:1456/alk/"#))
     }
 
     func testSynchronizeUsesRemoteOnlyRemoteConnectionAccountForCustomProvider() throws {
@@ -645,7 +645,7 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         XCTAssertEqual(tokens["id_token"] as? String, "id-remote-only")
         XCTAssertEqual(tokens["account_id"] as? String, "remote_openai_account")
         XCTAssertTrue(tomlText.contains(#"model_provider = "codexbar.relay-provider""#))
-        XCTAssertTrue(tomlText.contains("requires_openai_auth = true"))
+        XCTAssertFalse(tomlText.contains("requires_openai_auth = true"))
         XCTAssertTrue(tomlText.contains(#"base_url = "https://relay.example.com/v1""#))
     }
 
@@ -796,7 +796,7 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         XCTAssertTrue(tomlText.contains(#"model = "anthropic/claude-3.7-sonnet""#))
         XCTAssertTrue(tomlText.contains(#"base_url = "http://127.0.0.1:1457/v1""#))
         XCTAssertTrue(tomlText.contains(#"experimental_bearer_token = "codexbar-openrouter-gateway""#))
-        XCTAssertFalse(tomlText.contains("openai_base_url ="))
+        XCTAssertTrue(tomlText.contains(#"openai_base_url = "http://127.0.0.1:1456/alk/"#))
     }
 
     func testRouteResolverFallsBackToActiveTargetWhenRequestTargetIsUnset() throws {
@@ -867,7 +867,9 @@ final class CodexSyncServiceTests: CodexBarTestCase {
             let text = try String(contentsOf: CodexPaths.configTomlURL, encoding: .utf8)
             let root = String(text.prefix { $0 != "[" })
             XCTAssertTrue(root.contains("model_provider = \"codexbar.\(provider.id)\""))
-            XCTAssertFalse(root.contains("openai_base_url"))
+            XCTAssertTrue(root.contains(#"openai_base_url = "http://127.0.0.1:1456/alk/"#))
+            XCTAssertFalse(text.contains("chatgpt.com/backend-api/codex"))
+            XCTAssertFalse(text.contains("requires_openai_auth = true"))
             XCTAssertTrue(root.contains("review_model = \"\(provider.selectedModelID!)\""))
             XCTAssertTrue(text.contains(unrelated))
             XCTAssertTrue(text.contains(#"[model_providers."codexbar.chat"]"#))
@@ -960,7 +962,7 @@ final class CodexSyncServiceTests: CodexBarTestCase {
 
         XCTAssertEqual(try Data(contentsOf: CodexPaths.authURL), originalAuth)
         let text = try String(contentsOf: CodexPaths.configTomlURL, encoding: .utf8)
-        XCTAssertFalse(text.contains("openai_base_url"))
+        XCTAssertTrue(text.contains(#"openai_base_url = "http://127.0.0.1:1456/alk/"#))
         XCTAssertFalse(text.contains("CodexbarRemote"))
         XCTAssertFalse(text.contains("old-fixture-key"))
         XCTAssertTrue(text.contains("requires_openai_auth = false"))
@@ -1047,7 +1049,7 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         try service.synchronize(config: config)
         let text = try String(contentsOf: CodexPaths.configTomlURL, encoding: .utf8)
         XCTAssertTrue(text.contains(instructions))
-        XCTAssertTrue(text.hasPrefix("model_reasoning_effort") || text.hasPrefix("review_model"))
+        XCTAssertTrue(text.hasPrefix("openai_base_url = "))
         XCTAssertEqual(text.components(separatedBy: #"model_provider = "codexbar.example""#).count, 2)
         XCTAssertTrue(text.contains(#"name = "Line 1\u000ALine 2 \"quoted\"""#))
         XCTAssertTrue(text.contains(#"experimental_bearer_token = "fixture-$1-\\-key""#))
@@ -1105,7 +1107,7 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         config.openAI.webSocketSupportOverride = .automatic
         try service.synchronize(config: config)
         text = try String(contentsOf: CodexPaths.configTomlURL, encoding: .utf8)
-        XCTAssertFalse(text.contains("supports_websockets"))
+        XCTAssertFalse(text.components(separatedBy: #"[model_providers."codexbar.direct-ws"]"#).last!.contains("supports_websockets"))
     }
 
     func testChatGatewayDoesNotAdvertiseUnsupportedWebSocketTransport() throws {
@@ -1204,7 +1206,7 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         XCTAssertFalse(text.contains("name = \"OpenAI\"\n"))
     }
 
-    func testSynchronizeAndProviderDefinitionSyncInvokeContinuityAndAlignmentHooksNonFatally() throws {
+    func testSynchronizationKeepsDesktopContinuityWithoutMutatingHistoricalThreads() throws {
         let provider = self.compatibleProvider(id: "relay", wire: .responses)
         let oauthAccount = CodexBarProviderAccount(
             id: "acct_new",
@@ -1229,37 +1231,37 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         )
 
         var continuityCalls = 0
-        var alignedProviders: [String] = []
+        let history = CodexPaths.codexRoot.appendingPathComponent("sessions/original.jsonl")
+        let original = Data(#"{"type":"session_meta","payload":{"model_provider":"openai"}}"#.utf8)
+        try CodexPaths.writeSecureFile(original, to: history)
+        let db = Data("original-state".utf8)
+        try CodexPaths.writeSecureFile(db, to: CodexPaths.stateSQLiteURL)
         let service = CodexSyncService(
             syncDesktopStateForAccountSwitch: { _, _ in
                 continuityCalls += 1
                 throw SyncFailure.configWriteFailed
-            },
-            alignThreadModelProvider: { target in
-                alignedProviders.append(target)
-                throw SyncFailure.configWriteFailed
             }
         )
 
-        // 即使内部连续性与对齐钩子抛出错误，synchronize 仍应成功返回。
+        // 桌面项目同步失败不影响供应商切换。
         try service.synchronize(config: config)
         XCTAssertEqual(continuityCalls, 1)
-        XCTAssertEqual(alignedProviders, ["openai"])
+        XCTAssertEqual(try Data(contentsOf: history), original)
 
         // 根级 model_provider 未变化时，synchronizeProviderDefinitions 不触发对齐钩子。
         var updatedConfig = config
         updatedConfig.providers[1].accounts[0].apiKey = "rotated-key"
         try service.synchronizeProviderDefinitions(config: updatedConfig)
-        XCTAssertEqual(alignedProviders, ["openai"])
+        XCTAssertEqual(try Data(contentsOf: history), original)
 
-        // 切到兼容中转时，应触发对齐钩子为 codexbar.relay，且不改写 auth.json，不触发账号切换连续性钩子。
+        // 切到兼容中转时，历史仍然保持原样。
         var relayConfig = config
         relayConfig.active = CodexBarActiveSelection(providerId: provider.id, accountId: provider.activeAccountId)
         try service.synchronize(config: relayConfig)
         XCTAssertEqual(continuityCalls, 1)
-        XCTAssertEqual(alignedProviders, ["openai", "codexbar.relay"])
+        XCTAssertEqual(try Data(contentsOf: history), original)
 
-        // 根级 model_provider 变化（如清空第三方服务恢复内置 openai）时，应触发对齐钩子。
+        XCTAssertEqual(try Data(contentsOf: CodexPaths.stateSQLiteURL), db)
         let retiredTOML = Data(
             """
             model_provider = "codexbar.retired"
@@ -1276,7 +1278,7 @@ final class CodexSyncServiceTests: CodexBarTestCase {
         try CodexPaths.writeSecureFile(validOAuth, to: CodexPaths.authURL)
 
         try service.synchronizeProviderDefinitions(config: CodexBarConfig())
-        XCTAssertEqual(alignedProviders, ["openai", "codexbar.relay", "openai"])
+        XCTAssertEqual(try Data(contentsOf: history), original)
     }
 
     private func compatibleProvider(id: String, wire: CodexBarWireAPI) -> CodexBarProvider {

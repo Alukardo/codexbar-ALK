@@ -128,7 +128,7 @@ final class OpenAIUsagePollingService {
 
     private func refreshActiveAccount(force: Bool) async {
         guard let account = OpenAIUsagePollingPolicy.accountToRefresh(
-            activeProvider: self.store.activeProvider,
+            activeProvider: self.store.resolvedRoute?.targetProvider,
             activeAccount: self.store.activeAccount(),
             now: self.now(),
             maxAge: self.refreshInterval,

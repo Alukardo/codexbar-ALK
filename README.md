@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="./LICENSE"><img alt="license MIT" src="https://img.shields.io/badge/license-MIT-blue" /></a>
-  <a href="https://github.com/lizhelang/codexbar/releases"><img alt="release v2.0.4" src="https://img.shields.io/badge/release-v2.0.4-orange" /></a>
+  <a href="https://github.com/Alukardo/codexbar-ALK/releases"><img alt="release v2.0.4 Build 86" src="https://img.shields.io/badge/release-v2.0.4%20Build%2086-orange" /></a>
   <img alt="platform macOS" src="https://img.shields.io/badge/platform-macOS-black" />
   <img alt="language Swift" src="https://img.shields.io/badge/language-Swift-f05138" />
 </p>
@@ -25,7 +25,9 @@
 
 `codexbar` 是一个面向 macOS 的菜单栏工具。它不重做 Codex，而是把“切账号、切 provider 时最容易把上下文和历史切散”的那一段工作收回来。
 
-2.0.4 新增默认关闭的「额度恢复后自动继续」：确认账号与线程后，等待服务端额度恢复并继续原线程。完整改动见[发布说明](./docs/releases/2.0.4.md)；本版本同时包含 2.0.3 的上下文设置、用量采集性能与界面改进。
+**[下载 ALK 首个正式版 2.0.4 Build 86](https://github.com/Alukardo/codexbar-ALK/releases/tag/v2.0.4-86)** · Apple Silicon · macOS 13 及以上。
+
+上游 2.0.4 新增默认关闭的「额度恢复后自动继续」：确认账号与线程后，等待服务端额度恢复并继续原线程。完整改动见[发布说明](./docs/releases/2.0.4.md)；本版本同时包含 2.0.3 的上下文设置、用量采集性能与界面改进。
 
 > 切账号 / 切 provider，不等于把 Codex 原本的 session 池拆成几份。
 
@@ -37,7 +39,7 @@
 - 手动切换模式下，可确认账号与线程，在额度恢复后自动继续原线程；默认关闭
 - 读取 Codex、Claude Code、OpenCode、DeepSeek Harness、Antigravity 的本地用量；按账号同步 Grok Bot、Grok 网页与 Cursor 的服务端用量，并保留旧版 CSV 导入
 - 在菜单栏先选软件，再切换今天 / 本月 / 总计（另有近 7 天 / 近 30 天），以及 Token / 费用视角
-- 切换只影响后续新会话，不会把已有历史 session 从共享池子里“切没了”
+- ALK 支持在原线程恢复 OpenAI 旧会话，保留原有会话 ID 和历史元数据
 
 ## 它主要解决什么问题
 
@@ -66,7 +68,7 @@
 - 仍然只保留一个 `~/.codex`
 - 保留 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 这一套共享历史池
 - 当前激活的 provider / account 会同步到 `~/.codex/config.toml` 和 `~/.codex/auth.json`
-- 切换只影响之后发起的新请求和新会话
+- 可在 Codex 运行时切换。旧会话可能继续消耗原供应商额度，请保存任务后重启客户端，查看[切换说明](#alk-版的旧线程路由)
 
 这也是它最核心的价值：切账号 / 切 provider，不等于把 Codex 原本的历史池拆掉。
 
@@ -132,8 +134,30 @@ OpenRouter 继续使用现有的 Responses 转发服务，
 会同步更新受管配置；手工维护的其他 provider、profile、MCP 配置和
 `model_catalog_json` 模型目录引用会保留。
 
-切回 OpenAI 时会恢复 OpenAI 的请求目标和对应认证。已有会话可能继续使用此前的
-配置；切换服务后建议新开会话。第三方协议兼容不代表所有 Codex 功能均受支持。
+### ALK 版的往返切换
+
+开启自动调度前会记住当时选择的服务和账号，包括第三方中转站。关闭后恢复该选择。自动调度开启时，所有账号的「使用」均禁用。手动模式下，状态灯显示重启前的目标或请求异常，按钮反映已保存的选择。待重启期间可以直接点击原账号的「使用」切回，红灯账号仍可手动重试。
+
+切回原目标后，重复的重启提醒会清除。若旧进程仍保留官方调度连接，面板会单独提示。配置与面板目标不一致时，先核对配置和实际请求。切换前的流量记录不会作为新选择已生效的依据。
+
+### ALK 版的旧线程路由
+
+**切换前先确认可以将后续请求中的历史上下文和工具结果发送给所选服务。** Codex 会缓存运行中的连接，并在恢复时沿用创建线程时的 provider ID。
+
+1. Codex 运行期间可以在额度面板切换账号或开启官方自动调度。新配置立即写入，已有连接和本机网关可能在不同时间切换。**旧会话可能继续消耗原供应商额度。**
+2. 涉及第三方的切换会保留重启前的请求目标，另列已保存的新目标。请保存任务，完全退出并重新打开 Codex 刷新状态，独立 CLI 需单独重启。设置 → 账号与路由 → 切换后提醒重启 Codex 可关闭提醒，目标和 HTTP 观测仍保留。
+3. 保持 Codexbar 运行，重开客户端，恢复旧线程。确认菜单栏的目标与近期 HTTP 记录。若看到 OpenAI 或旧网关流量，请核对其他客户端及项目级覆盖项。
+
+| 线程保存的 provider ID | 选中第三方时的请求路径 |
+| --- | --- |
+| 内置 `openai` | 根级 `openai_base_url` 指向本机旧线程转发入口 |
+| `codexbar.openai-oauth` 及其 Reserve 别名 | 通过同一入口使用选定的模型和第三方认证 |
+| 新建第三方线程 | 使用所选服务配置。原生 Responses 直连，Chat 和旧 OpenRouter 使用其专用网关 |
+| 其他独立服务和手工维护的 profile | 保留原定义，检查其独立的请求目的地 |
+
+旧线程入口只监听 `127.0.0.1:1456`，使用独立的本机路径。只转发 Responses 与 compact，重新生成请求头，拒绝旧聚合请求和上游重定向。第三方错误直接返回。若 Codexbar 未启动、端口被占用或目标不支持请求，先排除相应问题。切回 OpenAI 后恢复官方路由。原 `~/.codex` 下的线程数据库和 JSONL 不做批量改写。
+
+菜单栏读本机 HTTP 日志，仅汇总最近一次配置同步后、近五分钟内最多 300 条相关记录，包含自动审查等后台请求。日志缺失、WebSocket 和独立客户端可能影响覆盖范围。HTTP 2xx 只反映该请求收到成功响应头，金额以服务商账单为准。
 
 ### 用量来源与视角
 
@@ -184,7 +208,7 @@ Codex 的历史用量使用本机 `~/.codexbar/cost-usage.sqlite` 派生索引�
 
 ## 版本检测与更新
 
-修复后的客户端运行时会直接扫描 GitHub Releases 列表，选择**第一个可安装的正式稳定版本**；应用启动时会做非阻塞检查，菜单栏里也可以手动触发“检查更新”。
+ALK 版只检查 [Alukardo/codexbar-ALK 的正式发布](https://github.com/Alukardo/codexbar-ALK/releases)，选择**第一个可安装的正式稳定版本**；应用启动时会做非阻塞检查，菜单栏里也可以手动触发“检查更新”。
 
 但要特别说明当前边界：
 
@@ -244,7 +268,7 @@ Codex 的历史用量使用本机 `~/.codexbar/cost-usage.sqlite` 派生索引�
 
 额度页顶部显示所选时间范围的总 Token、费用估算和数据源状态，可以切换日期和指标。软件以紧凑的平铺分段展示，账号数量并入标题、更新时间并入账号行。总览行的「排序」可调整并保存软件顺序；工具用量页则按当前时段的 Token 从高到低排列，同量时保持原顺序。各软件点击标题即可在本页展开／收起，并记住状态。Codex 收起后仍显示当前账号、额度、模型、推理强度、服务档位和上下文设置；展开只追加其他账号和管理内容，保留 GPT Reserve、重置卡及账号操作。
 
-添加账号与连接中转站统一使用顶部「＋」；已有账号在各软件分段内管理。标题旁的小图表按钮进入该软件的用量详情，「…」菜单保留刷新、自动识别、启用或暂停及 Cursor CSV 导入等操作。目录和 CSV 等配置放在「读取设置」。暂停的软件仍可在额度页启用。
+添加账号与连接中转站统一使用顶部「＋」；已有账号在各软件分段内管理。标题旁的小图表按钮进入该软件的用量详情，「…」菜单保留刷新、自动识别、启用或暂停及 Cursor CSV 导入等操作。目录和 CSV 等配置放在「读取设置」。额度页和排序模式只显示「设置 → AI 工具」里勾选的软件。第三方中转站保留在 Codex 展开区，跟随 Codex 显示或隐藏。重新勾选可恢复显示。
 
 退出应用时，右键单击菜单栏里的 Codexbar 图标，选择「退出 Codexbar」；也支持 Control＋单击。Codex「账号管理」标题旁不再放置「…」菜单，界面语言统一在「设置 → 常规」中调整。
 
@@ -300,8 +324,8 @@ DSH 的历史余额快照与实时 API 查询分开显示。新旧 DeepSeek 服�
 ## 本地构建
 
 ```sh
-git clone https://github.com/lizhelang/codexbar.git
-cd codexbar
+git clone https://github.com/Alukardo/codexbar-ALK.git
+cd codexbar-ALK
 open codexbar.xcodeproj
 ```
 

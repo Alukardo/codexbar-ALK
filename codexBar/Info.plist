@@ -16,6 +16,6 @@
 	<key>NSUserNotificationsUsageDescription</key>
 	<string>在重置卡即将过期时发出提醒。</string>
 	<key>CodexBarGitHubReleasesURL</key>
-	<string>https://api.github.com/repos/lizhelang/codexbar/releases</string>
+	<string>https://api.github.com/repos/Alukardo/codexbar-ALK/releases</string>
 </dict>
 </plist>

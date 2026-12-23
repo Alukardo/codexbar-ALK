@@ -10,6 +10,8 @@ extension Notification.Name {
 }
 
 protocol OpenAIAccountGatewayControlling: AnyObject {
+    func setLegacyRoute(_ route: LegacyThreadRoute?)
+    var isRouteListenerReady: Bool { get }
     func startIfNeeded()
     func stop()
     func updateState(
@@ -22,8 +24,21 @@ protocol OpenAIAccountGatewayControlling: AnyObject {
         proxyByAccountID: [String: OpenAIAccountGatewayConfiguredProxy]
     )
     func currentRoutedAccountID() -> String?
+    func trafficSnapshot() -> GatewayTraffic
     func stickyBindingsSnapshot() -> [OpenAIAggregateStickyBindingSnapshot]
     @discardableResult func clearStickyBinding(threadID: String) -> Bool
+}
+
+nonisolated struct GatewayTraffic: Equatable, Sendable {
+    var active: Set<String> = []
+    var blocked: Set<String> = []
+    var failures: [String: Int] = [:]
+}
+
+extension OpenAIAccountGatewayControlling {
+    func trafficSnapshot() -> GatewayTraffic { GatewayTraffic() }
+    func setLegacyRoute(_ route: LegacyThreadRoute?) {}
+    var isRouteListenerReady: Bool { false }
 }
 
 enum OpenAIAccountGatewayConfiguration {
@@ -884,6 +899,15 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
     private let routeJournalStore: OpenAIAggregateRouteJournalStoring
     private let diagnosticsReporter: (OpenAIAccountGatewayUpstreamFailureDiagnostic) -> Void
 
+    private var legacyRoute: LegacyThreadRoute?
+    private var ready = false
+    var isRouteListenerReady: Bool { self.stateQueue.sync { self.ready } }
+
+
+    func setLegacyRoute(_ route: LegacyThreadRoute?) {
+        self.stateQueue.sync { self.legacyRoute = route }
+    }
+
     private var listener: NWListener?
     private var accounts: [TokenAccount] = []
     private var quotaSortSettings = CodexBarOpenAISettings.QuotaSortSettings()
@@ -896,6 +920,32 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
     private var explicitProxyImagesSessions: [OpenAIAccountGatewayConfiguredProxy: URLSession] = [:]
     private var stickyBindings: [String: StickyBinding] = [:]
     private var runtimeBlockedAccounts: [String: RuntimeBlockedAccount] = [:]
+    private var trafficCounts: [String: Int] = [:]
+    private var recentFailures: [String: (Int, Date)] = [:]
+
+    private func trackTraffic(_ id: String, delta: Int) {
+        stateQueue.sync {
+            let count = (self.trafficCounts[id] ?? 0) + delta
+            self.trafficCounts[id] = count > 0 ? count : nil
+        }
+    }
+
+    private func trackStatus(_ id: String, _ status: Int) {
+        stateQueue.sync {
+            self.recentFailures[id] = status >= 400 ? (status, Date()) : nil
+        }
+    }
+
+    func trafficSnapshot() -> GatewayTraffic {
+        stateQueue.sync {
+            let now = Date()
+            let active = Set(self.trafficCounts.keys)
+            let blocked = Set(self.runtimeBlockedAccounts.filter { $0.value.retryAt > now }.keys)
+            let failures = self.recentFailures.filter { now.timeIntervalSince($0.value.1) < 300 }.mapValues { $0.0 }
+            return GatewayTraffic(active: active, blocked: blocked, failures: failures)
+        }
+    }
+
     private var lastRoutedAccountID: String?
 
     init(
@@ -943,23 +993,25 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
     }
 
     func startIfNeeded() {
-        self.listenerQueue.async {
+        self.listenerQueue.async { [self] in
             guard self.listener == nil else { return }
 
             do {
                 let port = NWEndpoint.Port(rawValue: self.runtimeConfiguration.port)!
-                let listener = try NWListener(using: .tcp, on: port)
+                let parameters = NWParameters.tcp
+                parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+                let listener = try NWListener(using: parameters)
                 listener.newConnectionHandler = { [weak self] connection in
                     guard let self else { return }
                     connection.start(queue: self.listenerQueue)
                     self.receiveRequest(on: connection, accumulated: Data())
                 }
-                listener.stateUpdateHandler = { state in
-                    if case .failed = state {
-                        self.listenerQueue.async {
-                            self.listener = nil
-                        }
+                listener.stateUpdateHandler = { [weak self, weak listener] state in
+                    guard let self, let listener, self.listener === listener else { return }
+                    self.stateQueue.sync {
+                        if case .ready = state { self.ready = true } else { self.ready = false }
                     }
+                    if case .failed = state { self.listener = nil }
                 }
                 self.listener = listener
                 listener.start(queue: self.listenerQueue)
@@ -973,6 +1025,7 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         self.listenerQueue.sync {
             self.listener?.cancel()
             self.listener = nil
+            self.stateQueue.sync { self.ready = false }
         }
     }
 
@@ -989,6 +1042,7 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         let filteredProxyByAccountID = proxyByAccountID.filter { knownIDs.contains($0.key) }
         let proxiesInUse = Set(Array(filteredProxyByAccountID.values) + [defaultProxy].compactMap { $0 })
         self.stateQueue.async {
+            self.recentFailures = self.recentFailures.filter { knownIDs.contains($0.key) }
             self.accounts = accounts
             self.quotaSortSettings = quotaSortSettings
             self.accountUsageMode = accountUsageMode
@@ -1092,7 +1146,7 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
 
         let contentLength = Int(headers["content-length"] ?? "") ?? 0
         let bodyOffset = headerRange.upperBound
-        guard data.count >= bodyOffset + contentLength else { return nil }
+        guard contentLength >= 0, contentLength <= data.count - bodyOffset else { return nil }
 
         let body = data.subdata(in: bodyOffset..<(bodyOffset + contentLength))
         return ParsedGatewayRequest(
@@ -1104,6 +1158,23 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
     }
 
     private func handle(request: ParsedGatewayRequest, on connection: NWConnection) {
+        if let legacy = self.stateQueue.sync(execute: { self.legacyRoute }) {
+            // 旧聚合路径、图片及未识别的请求一律拒绝，不能落入官方账号候选池。
+            guard request.path.hasPrefix(legacy.prefix + "/"),
+                  request.headers["host"] == "127.0.0.1:\(self.runtimeConfiguration.port)" else {
+                self.sendJSONResponse(on: connection, statusCode: 409,
+                                      body: #"{"error":{"message":"Route changed. Restart Codex and resume this thread."}}"#)
+                return
+            }
+            if request.method == "GET" {
+                // Codex 内置 openai 可能先尝试 WebSocket，426 使其改用同地址的 HTTP。
+                self.sendJSONResponse(on: connection, statusCode: 426,
+                                      body: #"{"error":{"message":"Use HTTP Responses."}}"#)
+                return
+            }
+            Task { await self.relayLegacyRequest(request, via: legacy, on: connection) }
+            return
+        }
         let method = request.method.uppercased()
         let route = OpenAIAccountGatewayResponsesRoute(requestPath: request.path)
 
@@ -1122,6 +1193,39 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
                 statusCode: 404,
                 body: #"{"error":{"message":"not found"}}"#
             )
+        }
+    }
+
+    private func relayLegacyRequest(_ request: ParsedGatewayRequest, via route: LegacyThreadRoute,
+                                    on connection: NWConnection) async {
+        var started = false
+        do {
+            let upstream = try route.upstream(request)
+            guard self.stateQueue.sync(execute: { self.legacyRoute == route }) else { throw URLError(.cancelled) }
+            let (bytes, response) = try await NoRouteRedirect.session.bytes(for: upstream)
+            guard let http = response as? HTTPURLResponse, !(300...399).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            let type = http.value(forHTTPHeaderField: "Content-Type") ?? "application/json"
+            let headers = "HTTP/1.1 \(http.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: http.statusCode))\r\nContent-Type: \(type)\r\nConnection: close\r\n\r\n"
+            started = true
+            try await self.send(Data(headers.utf8), on: connection)
+            var buffer = Data()
+            for try await byte in bytes {
+                buffer.append(byte)
+                if byte == 10 || buffer.count >= 16384 {
+                    try await self.send(buffer, on: connection)
+                    buffer.removeAll(keepingCapacity: true)
+                }
+            }
+            if !buffer.isEmpty { try await self.send(buffer, on: connection) }
+            connection.cancel()
+        } catch {
+            if started { connection.cancel() }
+            else {
+                self.sendJSONResponse(on: connection, statusCode: 502,
+                                      body: #"{"error":{"message":"Selected provider failed. No OpenAI fallback."}}"#)
+            }
         }
     }
 
@@ -1709,10 +1813,12 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         for (index, account) in candidates.enumerated() {
             do {
                 let established = try await attempt(account, requestedProtocol, readyBudget)
+                self.trackStatus(account.accountId, 101)
                 return (established.task, account, established.selectedProtocol)
             } catch {
                 let failure = self.classifyWebSocketFailure(error)
                 lastFailure = failure
+                if !Task.isCancelled { self.trackStatus(account.accountId, failure.statusCode ?? 502) }
                 if case .accountStatus(let statusCode) = failure {
                     self.runtimeBlockAccountStatusIfNeeded(
                         statusCode: statusCode,
@@ -1961,9 +2067,12 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
         }
 
         for (index, account) in candidates.enumerated() {
+            self.trackTraffic(account.accountId, delta: 1)
+            defer { self.trackTraffic(account.accountId, delta: -1) }
             let canTryNextCandidate = usedStickyContextRecovery == false && index < candidates.count - 1
             do {
                 let result = try await self.proxyPOSTResponses(request, account: account, route: route)
+                self.trackStatus(account.accountId, result.response.statusCode)
                 let responseFailure = self.failureForHTTPStatus(result.response.statusCode)
                 if let failure = responseFailure {
                     self.reportPOSTFailureDiagnostic(route: route, failure: failure)
@@ -2034,6 +2143,9 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
                 }
             } catch {
                 let failure = self.resolvedPOSTFailure(from: error)
+                if !Task.isCancelled && (error as? URLError)?.code != .cancelled {
+                    self.trackStatus(account.accountId, failure.statusCode ?? 502)
+                }
                 self.reportPOSTFailureDiagnostic(route: route, failure: failure)
                 if case .accountStatus(let statusCode) = failure {
                     self.runtimeBlockAccountStatusIfNeeded(
@@ -2812,6 +2924,8 @@ final class OpenAIAccountGatewayService: OpenAIAccountGatewayControlling {
     ) {
         Task { [weak self] in
             guard let self else { return }
+            self.trackTraffic(accountID, delta: 1)
+            defer { self.trackTraffic(accountID, delta: -1) }
             do {
                 for message in initialMessages {
                     try await self.forwardUpstreamWebSocketMessage(

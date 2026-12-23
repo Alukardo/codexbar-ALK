@@ -58,7 +58,7 @@ enum SettingsSaveRequestApplier {
            let provider = config.oauthProvider() {
             config.active.providerId = provider.id
             config.active.accountId = provider.activeAccountId
-        } else if request.accountUsageMode == .switchAccount {
+        } else if previousMode != .switchAccount && request.accountUsageMode == .switchAccount {
             config.restoreSwitchModeSelectionIfAvailable()
         }
         config.setOpenAIAccountOrderingMode(request.accountOrderingMode)

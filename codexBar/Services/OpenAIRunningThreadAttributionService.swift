@@ -198,15 +198,17 @@ struct OpenAIRunningThreadAttributionService {
         aggregateRouteHistory: [OpenAIAggregateRouteRecord],
         activations: [SwitchJournalStore.ActivationRecord]
     ) -> String? {
+        let latest = activations.last(where: { $0.timestamp <= lastRuntimeAt })
+        if let latest, latest.providerID != Self.openAIProviderID { return nil }
         if let routedAccountID = aggregateRouteHistory.last(where: {
             $0.threadID == threadID &&
-            $0.timestamp <= lastRuntimeAt &&
+            $0.timestamp <= lastRuntimeAt && $0.timestamp >= (latest?.timestamp ?? .distantPast) &&
             $0.accountID.isEmpty == false
         })?.accountID {
             return routedAccountID
         }
 
-        guard let activation = activations.last(where: { $0.timestamp <= lastRuntimeAt }),
+        guard let activation = latest,
               activation.providerID == Self.openAIProviderID,
               let accountID = activation.accountID,
               accountID.isEmpty == false else {

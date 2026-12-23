@@ -46,7 +46,6 @@ struct CodexSyncService: CodexSynchronizing {
     private let loadServiceTierCatalog: () -> CodexServiceTierCatalog?
     private let webSocketSupportDirective: (CodexBarConfig, ResolvedCodexRoute) -> CodexWebSocketSupportDirective
     private let syncDesktopStateForAccountSwitch: (Data?, Data) throws -> Void
-    private let alignThreadModelProvider: (String) throws -> Void
     private static let remoteConnectionProviderName = "CodexbarRemote"
     private static let managedProviderPrefix = "codexbar."
     private static let openAIBackendBaseURL = "https://chatgpt.com/backend-api/codex"
@@ -121,9 +120,6 @@ struct CodexSyncService: CodexSynchronizing {
                 previousAuthData: previousAuthData,
                 newAuthData: newAuthData
             )
-        },
-        alignThreadModelProvider: @escaping (String) throws -> Void = { targetProvider in
-            try CodexThreadProviderAlignmentService.live.alignThreads(to: targetProvider)
         }
     ) {
         self.ensureDirectories = ensureDirectories
@@ -136,7 +132,23 @@ struct CodexSyncService: CodexSynchronizing {
         self.loadServiceTierCatalog = loadServiceTierCatalog
         self.webSocketSupportDirective = webSocketSupportDirective
         self.syncDesktopStateForAccountSwitch = syncDesktopStateForAccountSwitch
-        self.alignThreadModelProvider = alignThreadModelProvider
+    }
+
+    // Read-only check for independent edits while the menu is open. Never log file contents.
+    func matchesRoute(_ route: ResolvedCodexRoute, config: CodexBarConfig) -> Bool {
+        guard let text = readString(CodexPaths.configTomlURL) else { return false }
+        let id = rootSettingValue(text, key: "model_provider")
+        let base = rootSettingValue(text, key: "openai_base_url")
+        if route.targetProvider.kind == .openAIOAuth {
+            let allowed = ReserveModelPolicy.isReserve(route.effectiveModel)
+                ? [Self.reserveProviderIdentifier(for: route.targetProvider)]
+                : ["openai", Self.providerIdentifier(for: route.targetProvider)]
+            let expected = routesBuiltInOpenAIThroughGateway(config: config, route: route)
+                ? OpenAIAccountGatewayConfiguration.baseURLString : nil
+            return allowed.contains(id ?? "") && base == expected
+        }
+        return id == Self.providerIdentifier(for: route.targetProvider) &&
+            base?.hasPrefix("http://127.0.0.1:1456/alk/") == true
     }
 
     func synchronize(config: CodexBarConfig) throws {
@@ -169,6 +181,9 @@ struct CodexSyncService: CodexSynchronizing {
                 try self.writeSecureFile(authData, CodexPaths.authURL)
             }
             try self.writeSecureFile(tomlData, CodexPaths.configTomlURL)
+            guard self.readData(CodexPaths.configTomlURL) == tomlData else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
         } catch {
             if authData != nil {
                 try? self.restoreSnapshot(previousAuthData, at: CodexPaths.authURL)
@@ -183,11 +198,6 @@ struct CodexSyncService: CodexSynchronizing {
             } catch {
                 NSLog("codexbar 同步桌面端项目状态失败（非致命）：%@", error.localizedDescription)
             }
-        }
-        do {
-            try self.alignThreadModelProvider(modelProviderName)
-        } catch {
-            NSLog("codexbar 对齐会话提供商失败（非致命）：%@", error.localizedDescription)
         }
     }
 
@@ -249,15 +259,6 @@ struct CodexSyncService: CodexSynchronizing {
         guard text != existing else { return }
         try self.ensureDirectories()
         try self.writeSecureFile(Data(text.utf8), CodexPaths.configTomlURL)
-
-        if let newProvider = self.rootSettingValue(text, key: "model_provider"),
-           newProvider != selected {
-            do {
-                try self.alignThreadModelProvider(newProvider)
-            } catch {
-                NSLog("codexbar 对齐会话提供商失败（非致命）：%@", error.localizedDescription)
-            }
-        }
     }
 
     private func restoreSnapshot(_ snapshot: Data?, at url: URL) throws {
@@ -397,7 +398,18 @@ struct CodexSyncService: CodexSynchronizing {
         text: String
     ) throws -> String {
         var text = self.removeManagedProviderBlocks(text)
-        if let oauthProvider = config.oauthProvider() {
+        if let route, route.targetProvider.kind != .openAIOAuth {
+            let relay = try LegacyThreadRoute(route)
+            // 内置 openai ID 是保留名，只接受根级地址；受管别名也指向同一隔离入口。
+            text = self.upsertSetting(text, key: "openai_base_url", value: self.quote(relay.localURL))
+            var aliases: Set<String> = ["codexbar.openai-oauth"]
+            if let oauth = config.oauthProvider() { aliases.insert(Self.providerIdentifier(for: oauth)) }
+            for alias in aliases.sorted() {
+                for id in [alias, alias + ".reserve"] {
+                    text = self.appendLegacyAlias(to: text, id: id, relay: relay)
+                }
+            }
+        } else if let oauthProvider = config.oauthProvider() {
             // 旧任务保存普通 provider ID；选择 Reserve 只改变新任务默认配置，
             // 普通别名继续遵循已有的聚合或固定身份模式。
             let usesGateway = config.openAI.accountUsageMode == .aggregateGateway ||
@@ -424,16 +436,26 @@ struct CodexSyncService: CodexSynchronizing {
             guard let account = isSelected ? route?.targetAccount : savedProvider.activeAccount else { continue }
             if isSelected {
                 text = try self.appendProviderBlock(to: text, provider: savedProvider, account: account,
-                                                    requiresOpenAIAuth: route?.requiresOpenAIAuth == true,
                                                     webSocketSupport: directive)
             } else if savedProvider.enabled,
-                      let updated = try? self.appendProviderBlock(to: text, provider: savedProvider, account: account,
-                                                                  requiresOpenAIAuth: false) {
+                      let updated = try? self.appendProviderBlock(to: text, provider: savedProvider, account: account) {
                 text = updated
             }
         }
 
         return text.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+
+    private func appendLegacyAlias(to text: String, id: String, relay: LegacyThreadRoute) -> String {
+        let block = [
+            "[model_providers.\(self.quote(id))]",
+            "name = \"Codexbar ALK\"",
+            "base_url = \(self.quote(relay.localURL))",
+            "wire_api = \"responses\"",
+            "requires_openai_auth = false",
+            "supports_websockets = false",
+        ]
+        return text.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + block.joined(separator: "\n") + "\n"
     }
 
     private func appendOpenAIHTTPProviderBlock(
@@ -460,7 +482,6 @@ struct CodexSyncService: CodexSynchronizing {
         to text: String,
         provider: CodexBarProvider,
         account: CodexBarProviderAccount,
-        requiresOpenAIAuth: Bool,
         webSocketSupport: CodexWebSocketSupportDirective? = nil
     ) throws -> String {
         guard let apiKey = account.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -516,7 +537,7 @@ struct CodexSyncService: CodexSynchronizing {
             "[model_providers.\(self.quote(Self.providerIdentifier(for: provider)))]",
             "name = \(self.quote(displayName))",
             "wire_api = \"responses\"",
-            "requires_openai_auth = \(requiresOpenAIAuth)",
+            "requires_openai_auth = false",
             "base_url = \(self.quote(normalizedBaseURL))",
             "experimental_bearer_token = \(self.quote(trimmedBearerToken))",
         ]

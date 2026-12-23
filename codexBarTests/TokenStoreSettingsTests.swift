@@ -1102,7 +1102,7 @@ final class TokenStoreSettingsTests: CodexBarTestCase {
     }
 
     func testSaveOpenAIAccountSettingsWritesAccountOrderModeAndManualActivationBehavior() throws {
-        let store = TokenStore.shared
+        let store = TokenStore(openAIAccountGatewayService: OpenAIAccountGatewayControllerStub(), codexRunningProcessIDs: { [] })
         store.load()
         store.addOrUpdate(try self.makeOAuthAccount(accountID: "acct_alpha", email: "alpha@example.com"))
         store.addOrUpdate(try self.makeOAuthAccount(accountID: "acct_beta", email: "beta@example.com"))
@@ -1124,7 +1124,7 @@ final class TokenStoreSettingsTests: CodexBarTestCase {
     }
 
     func testSavingWebSocketOverrideUpdatesSelectedOAuthTransport() throws {
-        let store = TokenStore.shared
+        let store = TokenStore(openAIAccountGatewayService: OpenAIAccountGatewayControllerStub(), codexRunningProcessIDs: { [] })
         store.load()
         let account = try self.makeOAuthAccount(accountID: "acct_ws_transport", email: "ws@example.com")
         store.addOrUpdate(account)
@@ -1157,7 +1157,7 @@ final class TokenStoreSettingsTests: CodexBarTestCase {
     }
 
     func testSaveOpenAIUsageSettingsOnlyTouchesUsageFields() throws {
-        let store = TokenStore.shared
+        let store = TokenStore(openAIAccountGatewayService: OpenAIAccountGatewayControllerStub(), codexRunningProcessIDs: { [] })
         store.load()
         store.addOrUpdate(try self.makeOAuthAccount(accountID: "acct_alpha", email: "alpha@example.com"))
         try store.saveOpenAIAccountSettings(
@@ -1192,7 +1192,7 @@ final class TokenStoreSettingsTests: CodexBarTestCase {
     }
 
     func testSaveDesktopSettingsClearsLegacyPathAndPreservesAccountSettings() throws {
-        let store = TokenStore.shared
+        let store = TokenStore(openAIAccountGatewayService: OpenAIAccountGatewayControllerStub(), codexRunningProcessIDs: { [] })
         store.load()
         try store.saveOpenAIAccountSettings(
             OpenAIAccountSettingsUpdate(
@@ -1226,7 +1226,7 @@ final class TokenStoreSettingsTests: CodexBarTestCase {
     }
 
     func testSaveOpenAIAccountSettingsPersistsRemoteConnectionAccountID() throws {
-        let store = TokenStore.shared
+        let store = TokenStore(openAIAccountGatewayService: OpenAIAccountGatewayControllerStub(), codexRunningProcessIDs: { [] })
         store.load()
         store.addOrUpdate(try self.makeOAuthAccount(accountID: "acct_alpha", email: "alpha@example.com"))
         store.addOrUpdate(try self.makeOAuthAccount(accountID: "acct_beta", email: "beta@example.com"))
@@ -1250,7 +1250,7 @@ final class TokenStoreSettingsTests: CodexBarTestCase {
     }
 
     func testImportRemoteConnectionAccountPersistsTokensWithoutAddingMainAccount() throws {
-        let store = TokenStore.shared
+        let store = TokenStore(openAIAccountGatewayService: OpenAIAccountGatewayControllerStub(), codexRunningProcessIDs: { [] })
         store.load()
         store.addOrUpdate(try self.makeOAuthAccount(accountID: "acct_alpha", email: "alpha@example.com"))
         let remoteOnly = try self.makeOAuthAccount(
@@ -1276,7 +1276,7 @@ final class TokenStoreSettingsTests: CodexBarTestCase {
     }
 
     func testRestoreActiveSelectionPersistsPreviousCompatibleProvider() throws {
-        let store = TokenStore.shared
+        let store = TokenStore(openAIAccountGatewayService: OpenAIAccountGatewayControllerStub(), codexRunningProcessIDs: { [] })
         store.load()
 
         try store.addCustomProvider(
@@ -1306,7 +1306,7 @@ final class TokenStoreSettingsTests: CodexBarTestCase {
     }
 
     func testAddCustomProviderNamedOpenRouterAvoidsReservedProviderID() throws {
-        let store = TokenStore.shared
+        let store = TokenStore(openAIAccountGatewayService: OpenAIAccountGatewayControllerStub(), codexRunningProcessIDs: { [] })
         store.load()
 
         try store.addCustomProvider(

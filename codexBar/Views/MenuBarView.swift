@@ -246,7 +246,11 @@ struct MenuBarView: View {
     @State private var pendingCopiedOpenAIAccountGroupEmailHide: DispatchWorkItem?
     @State private var costSummaryAnchorView: NSView?
     @State private var resetCreditsAnchorView: NSView?
-    @State private var isProvidersExpanded = false
+    @State private var isProvidersExpanded = true
+    @State private var gatewayTraffic = GatewayTraffic()
+    @State private var observedFailures: [CodexBarHybridTargetSelection: (status: Int, expires: Date)] = [:]
+    @AppStorage(DesktopRouteSnapshot.reminderKey) private var remindAfterSwitch = true
+    @State private var routeCounts = RouteObservation()
     @State private var isManagementReordering = false
     @AppStorage("codexbar.menu.page") private var selectedPage: MenuPage = .limits
     @StateObject private var projectNavigation = ProjectUsageNavigation()
@@ -275,7 +279,7 @@ struct MenuBarView: View {
     @State private var monitorModelLoadID = UUID()
     @State private var isResetCreditsExpanded = false
     @State private var trendChartStyle: DashboardTrendChartStyle = .line
-    @State private var lastOpenAIManualSwitchResult: OpenAIManualSwitchResult?
+    @State private var switchFeedback: OpenAIStatusBannerPresentation?
     @State private var pendingResetCredit: RateLimitResetCreditItem?
     @State private var isConsumingResetCredit = false
     @State private var isAligningQuota = false
@@ -320,19 +324,8 @@ struct MenuBarView: View {
             summary: self.runningThreadSummary,
             quotaSortSettings: self.store.config.openAI.quotaSort,
             preferredAccountOrder: self.store.config.openAI.preferredDisplayAccountOrder,
-            highlightActiveAccount: self.store.config.openAI.accountUsageMode == .switchAccount
+            highlightActiveAccount: false
         )
-    }
-
-    private var otherOpenAIAccountGroups: [OpenAIAccountGroup] {
-        let currentID = self.activeOpenAIAccount?.accountId
-        return self.groupedAccounts.compactMap { group in
-            let accounts = group.accounts.filter { $0.accountId != currentID }
-            guard !accounts.isEmpty else { return nil }
-            return OpenAIAccountGroup(
-                id: group.id, email: group.email, displayTitle: group.displayTitle, accounts: accounts
-            )
-        }
     }
 
     private var runningThreadSummary: OpenAIRunningThreadAttribution.Summary {
@@ -361,12 +354,18 @@ struct MenuBarView: View {
         return self.store.oauthAccount(accountID: accountID)
     }
 
-    private var manualSwitchBanner: OpenAIStatusBannerPresentation? {
-        guard let lastOpenAIManualSwitchResult else { return nil }
-        return OpenAIAccountPresentation.manualSwitchBanner(
-            result: lastOpenAIManualSwitchResult,
-            targetAccount: self.store.oauthAccount(accountID: lastOpenAIManualSwitchResult.targetAccountID),
-            preferences: self.preferences
+    private func reportSwitchFailure(_ error: Error) {
+        let message: String
+        if case TokenStoreError.desktopStillRunning = error {
+            message = L.zh
+                ? "已保留原请求目标。请保存任务，完全退出 Codex 并结束旧 CLI 会话，再切换账号或开启自动调度。"
+                : "The current route is unchanged. Save your work, quit Codex and close old CLI sessions, then retry."
+        } else {
+            message = error.localizedDescription
+        }
+        switchFeedback = OpenAIStatusBannerPresentation(
+            title: L.zh ? "切换未完成" : "Switch not completed",
+            message: message, actionTitle: nil, tone: .warning
         )
     }
 
@@ -423,7 +422,10 @@ struct MenuBarView: View {
     }
 
     private var availableCount: Int {
-        store.accounts.filter { $0.usageStatus == .ok }.count
+        store.accounts.filter {
+            if case .warning = officialTraffic($0) { return false }
+            return true
+        }.count
     }
 
     private var openAIAvailabilityBadgeTitle: String? {
@@ -556,7 +558,7 @@ struct MenuBarView: View {
         .onChange(of: self.errorBanner) { _ in
             self.requestStatusItemLayoutRefresh()
         }
-        .onChange(of: self.lastOpenAIManualSwitchResult) { _ in
+        .onChange(of: self.switchFeedback) { _ in
             self.requestStatusItemLayoutRefresh()
         }
     }
@@ -580,19 +582,39 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 0) {
             self.menuHeader
 
-            ScrollViewReader { scroll in
-                AdaptiveMenuScrollContainer(
-                    maxHeight: MenuBarPopoverSizing.scrollBodyHeightLimit(
-                        availableHeight: self.statusItemAvailableContentHeight,
-                        preferredHeight: CGFloat(self.preferredMenuHeight)
-                    )
-                ) {
-                    self.scrollableMenuBody.id("menu-content-top")
+            VStack(spacing: 0) {
+                if selectedPage == .limits, let switchFeedback {
+                    self.openAIStatusBanner(switchFeedback, onDismiss: { self.switchFeedback = nil })
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                        .accessibilityIdentifier("codexbar.route.feedback")
+                } else if selectedPage == .limits && remindAfterSwitch && store.pendingDesktopRoute != nil &&
+                            !preferences.disabledTools.contains("codex") && !isManagementReordering {
+                    self.openAIStatusBanner(.init(
+                        title: L.zh ? "请重启 Codex 刷新状态" : "Restart Codex to refresh",
+                        message: L.zh
+                            ? "旧会话可能继续消耗原供应商额度。请保存任务，完全退出并重开 Codex。集成版请重启 ChatGPT，独立 CLI 需单独重启。"
+                            : "Old sessions may still charge the previous provider. Save your work, quit and reopen Codex or its ChatGPT host. Restart separate CLI sessions too.",
+                        actionTitle: nil, tone: .warning
+                    ))
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+                    .accessibilityIdentifier("codexbar.route.restart")
                 }
-                .onChange(of: self.menuScrollResetKey) { _ in
-                    scroll.scrollTo("menu-content-top", anchor: .top)
+                ScrollViewReader { scroll in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        self.scrollableMenuBody.id("menu-content-top")
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                    .onChange(of: self.menuScrollResetKey) { _ in
+                        scroll.scrollTo("menu-content-top", anchor: .top)
+                    }
                 }
             }
+            .frame(height: MenuBarPopoverSizing.scrollBodyHeightLimit(
+                availableHeight: self.statusItemAvailableContentHeight,
+                preferredHeight: CGFloat(self.preferredMenuHeight)
+            ), alignment: .top)
 
             Spacer(minLength: 0)
             MenuBarHeightResizeHandle()
@@ -800,8 +822,16 @@ struct MenuBarView: View {
     }
 
     private var activeOpenAIAccount: TokenAccount? {
-        if let route = try? CodexRouteResolver.resolve(config: self.store.config),
-           route.targetProvider.kind == .openAIOAuth {
+        if let pending = store.pendingDesktopRoute {
+            guard pending.providerID == store.config.oauthProvider()?.id else { return nil }
+            return store.oauthAccount(accountID: pending.accountID)
+        }
+        if let route = self.store.resolvedRoute {
+            guard route.targetProvider.kind == .openAIOAuth else { return nil }
+            if isAutomatic {
+                if let id = gatewayTraffic.active.sorted().first { return store.oauthAccount(accountID: id) }
+                return store.aggregateRoutedAccount
+            }
             return self.store.accounts.first(where: { $0.accountId == route.targetAccount.id })
         }
         guard self.store.activeProvider?.kind == .openAIOAuth else { return nil }
@@ -814,21 +844,9 @@ struct MenuBarView: View {
     private var activeOpenAIStatus: some View {
         if let account = self.activeOpenAIAccount {
             let usesReserve = ReserveModelPolicy.isReserve(self.requestRouteSummary?.model ?? self.store.activeModel)
-            let quotaExhausted = usesReserve
-                ? (account.lunaReserveRemainingPercent ?? 0) <= 0
-                : account.quotaExhausted
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(account.isBanned ? Color.red : (account.tokenExpired || quotaExhausted ? Color.orange : MenuSurface.accent))
-                        .frame(width: 7, height: 7)
-                        .accessibilityLabel(account.isBanned
-                            ? (L.zh ? "账号已停用" : "Account suspended")
-                            : (account.tokenExpired
-                                ? (L.zh ? "需要重新授权" : "Reauthorization required")
-                                : (quotaExhausted
-                                    ? (L.zh ? "额度已用尽" : "Quota exhausted")
-                                    : (L.zh ? "账号可用" : "Account available"))))
+                    officialTraffic(account).indicator
                     Text(self.accountIdentity(account))
                         .font(MenuSurface.font(size: 11, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
@@ -838,6 +856,8 @@ struct MenuBarView: View {
                         Text("Reserve").font(MenuSurface.font(size: 9)).foregroundStyle(.secondary)
                     }
                     AccountUpdateLabel(isCurrent: true, updatedAt: account.lastChecked, now: self.now)
+                    officialTraffic(account).useButton(automatic: isAutomatic, saved: store.isSavedTarget(
+                        providerID: store.config.oauthProvider()?.id, accountID: account.accountId)) { Task { await activateAccount(account) } }
                     self.activeOpenAIAccountActions(account)
                 }
 
@@ -860,20 +880,9 @@ struct MenuBarView: View {
     }
 
     private func activeOpenAIAccountActions(_ account: TokenAccount) -> some View {
-        let rowState = OpenAIAccountPresentation.rowState(
-            for: account, summary: self.runningThreadSummary,
-            accountUsageMode: self.store.config.openAI.accountUsageMode
-        )
         return Menu {
             if let email = OpenAIAccountPresentation.copyableAccountGroupEmail(account.email) {
                 Button(L.zh ? "复制邮箱" : "Copy email") { self.copyOpenAIAccountGroupEmail(email) }
-                Divider()
-            }
-            if !account.tokenExpired, !account.isBanned,
-               rowState.showsManualActivationAction(defaultBehavior: self.store.config.openAI.manualActivationBehavior) {
-                Button(L.useBtn) {
-                    Task { await self.activateAccount(account, trigger: OpenAIAccountPresentation.primaryManualActivationTrigger) }
-                }
                 Divider()
             }
             if !account.tokenExpired, !account.isBanned {
@@ -2150,14 +2159,19 @@ struct MenuBarView: View {
                     .foregroundStyle(MenuSurface.muted)
                     .padding(.vertical, 4)
             }
-            ForEach(self.preferences.toolOrder, id: \.self) { key in
+            if self.preferences.enabledTools.isEmpty {
+                Text(L.zh ? "请在「设置 → AI 工具」中勾选要显示的项目。" : "Select sections in Settings → AI Tools.")
+                    .font(MenuSurface.font(size: 11)).foregroundStyle(MenuSurface.muted)
+                    .padding(.vertical, 14)
+            }
+            ForEach(self.preferences.enabledTools, id: \.self) { key in
                 if key == "codex" {
                     self.codexManagementSection
                 } else if key == "antigravity" {
                     if self.isManagementReordering {
                         self.managementSoftwareHeader(key)
                             .padding(.vertical, 13)
-                    } else if self.shouldShowAntigravityManagementSection {
+                    } else {
                         self.antigravityManagementSection
                     }
                 } else if let client = ToolUsageClient(rawValue: key) {
@@ -2185,11 +2199,6 @@ struct MenuBarView: View {
         .help(self.isManagementReordering ? (L.zh ? "完成排序" : "Finish reordering") : (L.zh ? "调整软件顺序" : "Reorder tools"))
     }
 
-    private var shouldShowAntigravityManagementSection: Bool {
-        guard !self.isManagementReordering else { return false }
-        return !self.antigravityStore.accounts.isEmpty || self.antigravityStore.showsEmptySection
-    }
-
     private var codexManagementSection: some View {
         let collapsed = self.preferences.isManagementToolCollapsed("codex")
         return VStack(alignment: .leading, spacing: 6) {
@@ -2206,6 +2215,7 @@ struct MenuBarView: View {
         .padding(.vertical, 9)
         .overlay(alignment: .bottom) { MenuSurface.line.frame(height: 1) }
         .accessibilityIdentifier("codexbar.management.tool.codex")
+        .task(id: store.routeChangedAt) { await observeAccountTraffic() }
     }
 
     private var codexFeatureContent: some View {
@@ -2414,15 +2424,12 @@ struct MenuBarView: View {
     }
 
     private func toolManagementSection(_ client: ToolUsageClient) -> some View {
-        let enabled = !self.preferences.disabledTools.contains(client.rawValue)
         let collapsed = self.preferences.isManagementToolCollapsed(client.rawValue)
-        let snapshot = enabled ? self.toolUsageStore.quota(for: client)
-            : ToolQuotaSnapshot(client: client, status: .notConfigured, providerName: client.displayName,
-                statusDetail: L.zh ? "已暂停额度与用量采集" : "Limits and usage collection is paused")
+        let snapshot = self.toolUsageStore.quota(for: client)
         return VStack(alignment: .leading, spacing: 6) {
             self.managementSoftwareHeader(client.rawValue)
             if !self.isManagementReordering {
-                if client == .cursor, enabled, let cursorAccounts = self.toolUsageStore.managedCursorAccounts,
+                if client == .cursor, let cursorAccounts = self.toolUsageStore.managedCursorAccounts,
                    let connections = self.toolUsageStore.managedConnections {
                     CursorManagementPanel(
                         cursorAccounts: cursorAccounts, connections: connections, collapsed: collapsed,
@@ -2455,9 +2462,9 @@ struct MenuBarView: View {
                         mode: self.store.config.openAI.usageDisplayMode, expanded: false, toggle: {},
                         refresh: { self.toolUsageStore.refreshQuotasIfNeeded(force: true) },
                         showUsage: { self.showToolUsage(client) },
-                        managementMode: true, isRefreshing: enabled && self.toolUsageStore.isRefreshingQuotas,
-                        manage: { self.showToolManagement(client) }, canRefresh: enabled,
-                        statusTitle: enabled ? nil : (L.zh ? "已暂停" : "Paused"),
+                        managementMode: true, isRefreshing: self.toolUsageStore.isRefreshingQuotas,
+                        manage: { self.showToolManagement(client) }, canRefresh: true,
+                        statusTitle: nil,
                         showsHeader: false, compactManagementActions: true
                     )
                 }
@@ -2572,7 +2579,9 @@ struct MenuBarView: View {
     }
 
     private func managementMoveButton(_ key: String, offset: Int) -> some View {
-        let index = self.preferences.toolOrder.firstIndex(of: key) ?? 0
+        let visible = self.preferences.enabledTools
+        let index = visible.firstIndex(of: key) ?? 0
+        let title = ToolUsageClient(rawValue: key)?.displayName ?? "Codex"
         return Button { self.preferencesStore.moveManagementTool(key, by: offset) } label: {
             Image(systemName: offset < 0 ? "arrow.up" : "arrow.down")
                 .font(MenuSurface.font(size: 11, weight: .semibold))
@@ -2580,9 +2589,9 @@ struct MenuBarView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain).foregroundStyle(MenuSurface.accent)
-        .disabled(offset < 0 ? index == 0 : index == self.preferences.toolOrder.count - 1)
+        .disabled(offset < 0 ? index == 0 : index == visible.count - 1)
         .accessibilityLabel((offset < 0 ? (L.zh ? "上移 " : "Move up ") : (L.zh ? "下移 " : "Move down "))
-                            + (ToolUsageClient(rawValue: key)?.displayName ?? "Codex"))
+                            + title)
         .accessibilityIdentifier("codexbar.management.reorder.\(offset < 0 ? "up" : "down").\(key)")
     }
 
@@ -2666,13 +2675,91 @@ struct MenuBarView: View {
         self.sessionPageIndex = 0
     }
 
+    private func targetLabel(_ provider: CodexBarProvider?, _ id: String, pool: Bool) -> String {
+        if pool { return L.zh ? "OpenAI · 自动调度" : "OpenAI · Auto routing" }
+        guard let provider else { return L.zh ? "原服务已移除" : "Previous provider removed" }
+        if provider.kind == .openAIOAuth, let account = store.oauthAccount(accountID: id) {
+            return "OpenAI · " + accountIdentity(account)
+        }
+        guard let account = provider.accounts.first(where: { $0.id == id }) else { return provider.label }
+        return provider.label + " · " + privacyLabel(account.label)
+    }
+
+    private func pendingRouteSummary(_ old: DesktopRouteSnapshot, route: ResolvedCodexRoute) -> some View {
+        let original = store.config.provider(id: old.providerID)
+        let before = targetLabel(original, old.accountID, pool: old.pool)
+        let after = targetLabel(route.targetProvider, route.targetAccount.id, pool: isAutomatic)
+        return VStack(alignment: .leading, spacing: 5) {
+            Text((L.zh ? "请求目标（重启前）· " : "Before restart · ") + before)
+                .font(MenuSurface.font(size: 11, weight: .semibold))
+            Text((L.zh ? "已保存的新目标 · " : "Saved target · ") + after)
+                .font(MenuSurface.font(size: 11, weight: .medium))
+            Text(observationSummary(original: original, destination: route.targetProvider))
+                .foregroundStyle(.secondary)
+        }
+        .font(MenuSurface.font(size: 10))
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier("codexbar.route.pending")
+    }
+
+    private func observationSummary(original: CodexBarProvider?, destination: CodexBarProvider) -> String {
+        guard routeCounts.available else { return L.zh ? "等待可读取的 Codex HTTP 日志" : "Waiting for Codex HTTP logs" }
+        let same = original?.id == destination.id || (original?.baseURL != nil && original?.baseURL == destination.baseURL)
+        var parts = [String]()
+        if routeCounts.direct + routeCounts.bridge > 0 {
+            parts.append((same ? (L.zh ? "同一地址" : "Shared endpoint") : destination.label) + " ×\(routeCounts.direct + routeCounts.bridge)")
+        }
+        if routeCounts.previous > 0, let original { parts.append(original.label + " ×\(routeCounts.previous)") }
+        if routeCounts.localGateway > 0 { parts.append((L.zh ? "本机网关" : "Local gateway") + " ×\(routeCounts.localGateway)") }
+        if routeCounts.official > 0 { parts.append("OpenAI ×\(routeCounts.official)") }
+        if routeCounts.other > 0 { parts.append((L.zh ? "其他" : "Other") + " ×\(routeCounts.other)") }
+        if routeCounts.failed > 0 { parts.append((L.zh ? "失败" : "Failed") + " ×\(routeCounts.failed)") }
+        if parts.isEmpty { return L.zh ? "切换后尚未观察到 HTTP 请求" : "No HTTP requests observed since switching" }
+        return (L.zh ? "近 5 分钟 HTTP · " : "HTTP · 5 min · ") + parts.joined(separator: "  ")
+            + (L.zh ? "（按地址统计，无法区分账号）" : " (endpoints only, accounts unknown)")
+    }
+
     @ViewBuilder
     private var codexAccountRouteCard: some View {
         if self.activeOpenAIAccount != nil
             || self.requestRouteSummary != nil
             || (self.store.activeProvider != nil && self.store.activeProviderAccount != nil) {
             VStack(alignment: .leading, spacing: 10) {
-                self.activeOpenAIStatus
+                if store.routeFileMismatch {
+                    Text(L.zh ? "状态待确认：Codex 配置与面板目标不一致或无法读取，请检查配置。"
+                              : "Unconfirmed route. Codex configuration differs or cannot be read.")
+                        .font(MenuSurface.font(size: 10)).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let issue = store.routeIssue {
+                    Text(issue).font(MenuSurface.font(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+                if let pending = store.pendingDesktopRoute, let route = store.resolvedRoute {
+                    pendingRouteSummary(pending, route: route)
+                } else if let route = store.resolvedRoute, route.targetProvider.kind != .openAIOAuth {
+                    ThirdPartyRouteStatus(store: store, route: route, seen: routeCounts)
+                } else if let route = store.resolvedRoute {
+                    let target = isAutomatic ? (L.zh ? "OpenAI · 自动调度" : "OpenAI · Auto routing")
+                        : "OpenAI · " + (activeOpenAIAccount.map { accountIdentity($0) } ?? privacyLabel(route.targetAccount.label))
+                    Text((L.zh ? "请求目标 · " : "Target · ") + target)
+                        .font(MenuSurface.font(size: 11, weight: .semibold)).lineLimit(1)
+                }
+                if store.pendingDesktopRoute == nil, store.resolvedRoute?.targetProvider.kind == .openAIOAuth,
+                   routeCounts.available && routeCounts.other > 0 {
+                    Text(L.zh ? "近 5 分钟检测到其他地址的请求，请核对旧会话和独立客户端。"
+                              : "Other endpoints seen in the last 5 min. Check older sessions and other clients.")
+                        .font(MenuSurface.font(size: 10)).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if store.legacyPoolActive && remindAfterSwitch && store.pendingDesktopRoute == nil {
+                    Text(L.zh ? "自动调度已关闭。旧连接仍保留账号池，请重启 Codex 刷新状态。"
+                              : "Auto routing is off. Old connections retain pool access. Restart Codex to refresh.")
+                        .font(MenuSurface.font(size: 10)).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if self.preferences.isManagementToolCollapsed("codex") {
+                    self.activeOpenAIStatus
+                }
                 self.codexRouteControls
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -3087,7 +3174,7 @@ struct MenuBarView: View {
     private var openAIAccountsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text(L.zh ? "账号管理" : "ACCOUNT MANAGEMENT")
+                Text(L.zh ? "官方账号管理" : "Official accounts")
                     .font(MenuSurface.font(size: 11, weight: .bold, design: .monospaced))
                     .foregroundColor(.white)
                     .lineLimit(1)
@@ -3102,46 +3189,41 @@ struct MenuBarView: View {
 
                 Spacer(minLength: 8)
 
-                Picker(
-                    "",
-                    selection: Binding(
-                        get: { self.store.config.openAI.accountUsageMode },
-                        set: { mode in
-                            Task {
-                                await self.setOpenAIAccountUsageMode(mode)
-                            }
-                        }
-                    )
-                ) {
-                    ForEach(CodexBarOpenAIAccountUsageMode.allCases) { mode in
-                        Text(mode.menuToggleTitle)
-                            .tag(mode)
+                Toggle(L.zh ? "自动调度" : "Auto routing", isOn: Binding(
+                    get: { isAutomatic },
+                    set: { enabled in
+                        do {
+                            try store.setOfficialPoolEnabled(enabled)
+                            switchFeedback = nil
+                            clearError()
+                        } catch { reportSwitchFailure(error) }
                     }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.mini)
-                .fixedSize(horizontal: true, vertical: false)
-                .accessibilityIdentifier("codexbar.openai-mode-picker")
+                ))
+                .toggleStyle(OfficialPoolSwitchStyle())
+                .font(MenuSurface.font(size: 11, weight: .medium))
+                .fixedSize()
+                .disabled(store.accounts.isEmpty)
+                .help(L.zh ? "仅调度官方账号。关闭后恢复开启前的账号或中转站。" : "Route among OpenAI accounts. Turn off to restore manual routing.")
+                .accessibilityIdentifier("codexbar.official.auto")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 2)
 
-            if let manualSwitchBanner {
-                self.openAIStatusBanner(
-                    manualSwitchBanner,
-                    onAction: {
-                        guard let result = self.lastOpenAIManualSwitchResult else { return }
-                        Task {
-                            await self.applyManualSwitchRecommendation(result)
-                        }
-                    },
-                    onDismiss: {
-                        self.lastOpenAIManualSwitchResult = nil
-                    }
-                )
+            VStack(alignment: .leading, spacing: 10) {
+                self.officialAccountDetails
             }
+            .padding(.vertical, 10)
+            .padding(.horizontal, 11)
+            .background(RoundedRectangle(cornerRadius: 8).fill(MenuSurface.raised))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.primary.opacity(0.12))
+            }
+        }
+    }
 
+    private var officialAccountDetails: some View {
+        VStack(alignment: .leading, spacing: 10) {
             if let resetCreditBanner {
                 self.openAIStatusBanner(
                     resetCreditBanner,
@@ -3217,19 +3299,34 @@ struct MenuBarView: View {
                     RoundedRectangle(cornerRadius: 8)
                         .fill(MenuSurface.raised)
                 )
-            } else if !self.otherOpenAIAccountGroups.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    if self.activeOpenAIAccount != nil {
-                        Text(L.zh ? "其他账号" : "OTHER ACCOUNTS")
-                            .font(MenuSurface.font(size: 10, weight: .semibold))
-                            .foregroundStyle(MenuSurface.muted)
-                    }
-                    self.openAIAccountGroupsView(self.otherOpenAIAccountGroups)
-                }
-                .accessibilityIdentifier("codexbar.management.codex.other-accounts")
+            } else {
+                self.openAIAccountGroupsView(self.groupedAccounts)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func providerDisclosure(_ count: Int) -> some View {
+        Button {
+            isProvidersExpanded.toggle()
+            requestStatusItemLayoutRefresh()
+            DispatchQueue.main.async { self.requestStatusItemLayoutRefresh() }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(MenuSurface.font(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(isProvidersExpanded ? 90 : 0))
+                    .animation(.easeInOut(duration: 0.12), value: isProvidersExpanded)
+                Text(L.zh ? "第三方中转站" : "Third-party providers")
+                    .font(MenuSurface.font(size: 11, weight: .bold, design: .monospaced))
+                Text("\(count)")
+                    .font(MenuSurface.font(size: 10, weight: .medium))
+                    .foregroundColor(.secondary)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -3239,43 +3336,25 @@ struct MenuBarView: View {
 
         if providerCount > 0 {
             VStack(alignment: .leading, spacing: 8) {
-                Button {
-                    isProvidersExpanded.toggle()
-                    requestStatusItemLayoutRefresh()
-                    DispatchQueue.main.async {
-                        self.requestStatusItemLayoutRefresh()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(L.zh ? "第三方中转站" : "THIRD-PARTY PROVIDERS")
-                            .font(MenuSurface.font(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundColor(.white)
-
-                        Spacer()
-
-                        Text("\(providerCount)")
+                HStack(spacing: 10) {
+                    providerDisclosure(providerCount)
+                    Button {
+                        openAddProviderWindow(defaultPreset: .custom)
+                    } label: {
+                        Label(L.zh ? "添加中转站" : "Add provider", systemImage: "plus")
                             .font(MenuSurface.font(size: 10, weight: .medium))
-                            .foregroundColor(.secondary)
-
-                        Image(systemName: "chevron.right")
-                            .font(MenuSurface.font(size: 9, weight: .semibold))
-                            .foregroundColor(.secondary)
-                            .rotationEffect(.degrees(isProvidersExpanded ? 90 : 0))
-                            .animation(.easeInOut(duration: 0.12), value: isProvidersExpanded)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 2)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.borderless)
                 }
-                .buttonStyle(.plain)
 
                 if isProvidersExpanded {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(store.customProviders) { provider in
                             CompatibleProviderRowView(
                                 provider: provider,
-                                isActiveProvider: store.activeProvider?.id == provider.id,
-                                activeAccountId: provider.activeAccountId
+                                automatic: isAutomatic,
+                                savedAccountID: store.resolvedRoute?.targetProvider.id == provider.id ? store.resolvedRoute?.targetAccount.id : nil,
+                                traffic: { relayTraffic(provider, $0) }
                             ) { account in
                                 Task {
                                     await activateCompatibleProvider(
@@ -3283,8 +3362,12 @@ struct MenuBarView: View {
                                         accountID: account.id
                                     )
                                 }
+                            } onEditProvider: {
+                                openProviderEditor(provider)
                             } onAddAccount: {
                                 openAddProviderAccountWindow(provider: provider)
+                            } onEditAccount: { account in
+                                openProviderEditor(provider, account: account)
                             } onDeleteAccount: { account in
                                 deleteCompatibleAccount(providerID: provider.id, accountID: account.id)
                             } onDeleteProvider: {
@@ -3297,10 +3380,15 @@ struct MenuBarView: View {
                         if let provider = openRouterProvider {
                             OpenRouterProviderRowView(
                                 provider: provider,
-                                isActiveProvider: store.activeProvider?.id == provider.id,
-                                activeAccountId: provider.activeAccountId
+                                automatic: isAutomatic,
+                                savedAccountID: store.resolvedRoute?.targetProvider.id == provider.id ? store.resolvedRoute?.targetAccount.id : nil,
+                                traffic: { relayTraffic(provider, $0) }
                             ) { account in
                                 Task {
+                                    if provider.openRouterEffectiveModelID == nil {
+                                        openEditOpenRouterWindow(provider: provider)
+                                        return
+                                    }
                                     await activateOpenRouterProvider(accountID: account.id)
                                 }
                             } onSelectModel: { modelID in
@@ -3311,6 +3399,8 @@ struct MenuBarView: View {
                                 openAddOpenRouterAccountWindow(provider: provider)
                             } onEditModel: {
                                 openEditOpenRouterWindow(provider: provider)
+                            } onEditAccount: { account in
+                                openProviderEditor(provider, account: account)
                             } onDeleteAccount: { account in
                                 deleteOpenRouterAccount(accountID: account.id)
                             }
@@ -3325,6 +3415,7 @@ struct MenuBarView: View {
     private func openAIAccountGroupsView(_ groups: [OpenAIAccountGroup]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             ForEach(groups) { group in
+                if group.id != groups.first?.id { MenuSurface.line.frame(height: 1) }
                 VStack(alignment: .leading, spacing: 2) {
                     if group.accounts.count > 1 || group.representativeAccount.map({
                         self.accountIdentity($0) != self.privacyLabel($0.displayIdentifier)
@@ -3343,16 +3434,19 @@ struct MenuBarView: View {
                     }
 
                     ForEach(group.accounts) { account in
-                        let rowState = OpenAIAccountPresentation.rowState(
-                            for: account,
-                            summary: self.runningThreadSummary,
-                            accountUsageMode: self.store.config.openAI.accountUsageMode
+                        let traffic = officialTraffic(account)
+                        let rowState = OpenAIAccountRowState(
+                            isNextUseTarget: store.isSavedTarget(providerID: store.config.oauthProvider()?.id, accountID: account.accountId),
+                            runningThreadCount: self.runningThreadSummary.runningThreadCount(for: account.accountId),
+                            accountUsageMode: .switchAccount
                         )
                         AccountRowView(
                             account: account,
                             accountLabel: self.privacyLabel(account.displayIdentifier),
                             accountDetail: self.accountDetail(account, isSharedGroup: group.accounts.count > 1),
                             rowState: rowState,
+                            routeTraffic: traffic,
+                            automatic: isAutomatic,
                             isRefreshing: refreshingAccounts.contains(account.id),
                             usageDisplayMode: self.store.config.openAI.usageDisplayMode,
                             defaultManualActivationBehavior: self.store.config.openAI.manualActivationBehavior,
@@ -4012,6 +4106,7 @@ struct MenuBarView: View {
         _ account: TokenAccount,
         trigger: OpenAIManualActivationTrigger = .primaryTap
     ) async {
+        guard !isAutomatic else { return }
         do {
             let result = try await OpenAIManualActivationExecutor.execute(
                 targetAccountID: account.accountId,
@@ -4036,19 +4131,21 @@ struct MenuBarView: View {
                 )
             }
 
-            self.lastOpenAIManualSwitchResult = result
+            self.switchFeedback = store.pendingDesktopRoute == nil && !store.legacyPoolActive ? OpenAIAccountPresentation.manualSwitchBanner(
+                result: result, targetAccount: account, preferences: preferences
+            ) : nil
             self.refreshRunningThreadAttribution()
             self.clearError()
             Task { @MainActor in
                 OpenAIUsagePollingService.shared.refreshNow()
             }
         } catch {
-            self.lastOpenAIManualSwitchResult = nil
-            self.setGenericError(error.localizedDescription)
+            self.reportSwitchFailure(error)
         }
     }
 
     private func activateCompatibleProvider(providerID: String, accountID: String) async {
+        guard !isAutomatic else { return }
         guard self.reviewLegacyProviderCompatibility(providerID: providerID) else { return }
         let previousActiveProviderID = self.store.config.active.providerId
         let previousActiveAccountID = self.store.config.active.accountId
@@ -4073,13 +4170,15 @@ struct MenuBarView: View {
                 )
             }
 
+            self.switchFeedback = nil
             self.clearError()
         } catch {
-            self.setGenericError(error.localizedDescription)
+            self.reportSwitchFailure(error)
         }
     }
 
     private func activateOpenRouterProvider(accountID: String) async {
+        guard !isAutomatic else { return }
         let previousActiveProviderID = self.store.config.active.providerId
         let previousActiveAccountID = self.store.config.active.accountId
 
@@ -4097,24 +4196,26 @@ struct MenuBarView: View {
                 try self.store.activateOpenRouterProvider(accountID: accountID)
             }
 
+            self.switchFeedback = nil
             self.clearError()
         } catch {
-            self.setGenericError(error.localizedDescription)
+            self.reportSwitchFailure(error)
         }
     }
 
     private func selectOpenRouterModel(_ modelID: String) async {
+        guard !isAutomatic else { return }
         do {
             try self.store.updateOpenRouterSelectedModel(modelID)
             if let provider = self.store.openRouterProvider,
-               self.store.activeProvider?.id != provider.id,
+               self.store.resolvedRoute?.targetProvider.id != provider.id,
                let accountID = provider.activeAccountId {
                 await self.activateOpenRouterProvider(accountID: accountID)
                 return
             }
             self.clearError()
         } catch {
-            self.setGenericError(error.localizedDescription)
+            self.reportSwitchFailure(error)
         }
     }
 
@@ -4154,41 +4255,106 @@ struct MenuBarView: View {
         }
     }
 
-    private func setOpenAIAccountUsageMode(_ mode: CodexBarOpenAIAccountUsageMode) async {
-        let previousMode = self.store.config.openAI.accountUsageMode
-        let previousActiveProviderID = self.store.config.active.providerId
-        let previousActiveAccountID = self.store.config.active.accountId
-
-        do {
-            _ = try await OpenAIAccountUsageModeTransitionExecutor.execute(
-                configuredBehavior: self.store.config.openAI.manualActivationBehavior,
-                targetMode: mode,
-                currentMode: previousMode,
-                applyMode: {
-                    try self.store.updateOpenAIAccountUsageMode(mode)
-                },
-                rollbackMode: {
-                    try self.store.restoreOpenAIAccountUsageMode(
-                        previousMode,
-                        activeProviderID: previousActiveProviderID,
-                        activeAccountID: previousActiveAccountID
-                    )
-                },
-                launchNewInstance: {
-                    try self.store.updateOpenAIAccountUsageMode(mode)
-                }
-            )
-            self.lastOpenAIManualSwitchResult = nil
-            self.clearError()
-        } catch {
-            self.setGenericError(error.localizedDescription)
-        }
+    private var isAutomatic: Bool {
+        store.isOfficialPoolSelected && store.resolvedRoute?.routesOpenAITargetThroughGateway == true
     }
 
-    private func applyManualSwitchRecommendation(
-        _ result: OpenAIManualSwitchResult
-    ) async {
-        _ = result
+    private func requestFailure(_ site: String, _ account: String) -> String? {
+        let key = CodexBarHybridTargetSelection(providerId: site, accountId: account)
+        guard let failure = observedFailures[key], failure.expires > Date() else { return nil }
+        return (L.zh ? "请求异常 · HTTP " : "Request failed · HTTP ") + String(failure.status)
+    }
+
+    private func officialTraffic(_ account: TokenAccount) -> AccountTraffic {
+        let id = account.accountId
+        let route = store.resolvedRoute
+        let official = route?.targetProvider.kind == .openAIOAuth
+        let selected = isAutomatic
+            ? (gatewayTraffic.active.isEmpty ? store.aggregateRoutedAccountID == id : gatewayTraffic.active.contains(id))
+            : official && route?.targetAccount.id == id
+        let provider = store.config.oauthProvider()
+        let current = store.pendingDesktopRoute.map { $0.providerID == provider?.id && $0.accountID == id } ?? selected
+        let model = provider?.accounts.first(where: { $0.id == id })?.selectedModelID
+            ?? provider?.defaultModel ?? store.config.global.defaultModel
+        var failure = requestFailure(provider?.id ?? "", id)
+        if gatewayTraffic.blocked.contains(id) {
+            failure = L.zh ? "请求受限，等待额度恢复" : "Rate limited"
+        } else if let code = gatewayTraffic.failures[id] {
+            failure = (L.zh ? "请求异常 · HTTP " : "Request failed · HTTP ") + String(code)
+        }
+        return .official(account, current: current, reserve: ReserveModelPolicy.isReserve(model), failure: failure)
+    }
+
+    private func relayTraffic(_ site: CodexBarProvider, _ account: CodexBarProviderAccount) -> AccountTraffic {
+        if site.kind == .openRouter && site.openRouterEffectiveModelID == nil {
+            return .warning(L.requestTargetMissingModel)
+        }
+        if account.apiKey?.isEmpty != false { return .warning(L.zh ? "缺少 API Key" : "Missing API key") }
+        if let failure = requestFailure(site.id, account.id) { return .warning(failure) }
+        if let old = store.pendingDesktopRoute {
+            return old.providerID == site.id && old.accountID == account.id ? .current : .idle
+        }
+        guard let route = store.resolvedRoute, route.targetProvider.id == site.id,
+              route.targetAccount.id == account.id else { return .idle }
+        return .current
+    }
+
+    @MainActor
+    private func observeAccountTraffic() async {
+        routeCounts = RouteObservation()
+        gatewayTraffic = store.gatewayTraffic
+        guard let route = store.resolvedRoute else { return }
+        let start = store.routeChangedAt
+        let key = CodexBarHybridTargetSelection(providerId: route.targetProvider.id, accountId: route.targetAccount.id)
+        let direct: URL
+        let bridge: URL
+        if route.targetProvider.kind == .openAIOAuth {
+            direct = OpenAIAccountGatewayConfiguration.upstreamResponsesURL.deletingLastPathComponent()
+            bridge = direct
+        } else {
+            guard let relay = try? LegacyThreadRoute(route), let local = URL(string: relay.localURL) else { return }
+            direct = relay.destination
+            bridge = local
+        }
+        let pending = store.pendingDesktopRoute
+        let previousURL: URL? = pending.map { snapshot in
+            let provider = store.config.provider(id: snapshot.providerID)
+            if provider?.kind == .openAIOAuth { return OpenAIAccountGatewayConfiguration.upstreamResponsesURL.deletingLastPathComponent() }
+            if provider?.kind == .openRouter { return URL(string: OpenRouterGatewayConfiguration.baseURLString) ?? direct }
+            if provider?.usesChatCompletionsGateway == true { return URL(string: ChatCompletionsGatewayConfiguration.baseURLString) ?? direct }
+            return provider?.baseURL.flatMap { URL(string: $0) } ?? direct
+        }
+        var nextRead = Date.distantPast
+        while !Task.isCancelled {
+            store.refreshDesktopRoute()
+            guard store.routeChangedAt == start else { return }
+            let traffic = store.gatewayTraffic
+            if traffic != gatewayTraffic { gatewayTraffic = traffic }
+            if observedFailures.values.contains(where: { $0.expires <= Date() }) {
+                observedFailures = observedFailures.filter { $0.value.expires > Date() }
+            }
+            if Date() >= nextRead {
+                store.verifySavedRoute()
+                nextRead = Date().addingTimeInterval(5)
+                let db = CodexPaths.logsSQLiteURL
+                let since = max(start, Date().addingTimeInterval(-300))
+                let sample = await Task.detached(priority: .utility) {
+                    RouteObservation.readSample(dbURL: db, since: since, direct: direct, bridge: bridge, previous: previousURL)
+                }.value
+                guard !Task.isCancelled, store.routeChangedAt == start else { return }
+                store.refreshDesktopRoute()
+                guard store.routeChangedAt == start else { return }
+                routeCounts = sample.counts
+                if pending == nil, !route.routesOpenAITargetThroughGateway, !store.routeFileMismatch, let code = sample.latestStatus {
+                    if code >= 400 {
+                        observedFailures[key] = (code, sample.timestamp.addingTimeInterval(300))
+                    } else if (200..<300).contains(code) {
+                        observedFailures[key] = nil
+                    }
+                }
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
     }
 
     private func clearStaleAggregateStickyIfNeeded() {
@@ -4395,6 +4561,29 @@ struct MenuBarView: View {
         }
     }
 
+    private func openProviderEditor(_ provider: CodexBarProvider, account: CodexBarProviderAccount? = nil) {
+        requestCloseStatusItemMenu()
+        let id = "edit-provider-\(provider.id)-\(account?.id ?? "site")"
+        let title = account == nil ? (L.zh ? "编辑中转站" : "Edit provider") : (L.zh ? "编辑账号" : "Edit account")
+        DetachedWindowPresenter.shared.show(
+            id: id, title: title, size: CGSize(width: 460, height: account == nil ? 430 : 270)
+        ) {
+            ProviderEditor(provider: provider, account: account) { name, address, wire, model, key in
+                if let account {
+                    try store.editProviderAccount(provider, accountID: account.id, label: name, replacementKey: key)
+                } else {
+                    guard confirmDeepSeekCompatibility(presetID: provider.presetID, baseURL: address) else { return }
+                    try store.editProvider(provider, label: name, baseURL: address, wireAPI: wire, model: model)
+                }
+                clearError()
+                DetachedWindowPresenter.shared.close(id: id)
+                if account == nil && wire != provider.wireAPI { showProviderCompatibilityNoticeIfNeeded(wireAPI: wire) }
+            } onCancel: {
+                DetachedWindowPresenter.shared.close(id: id)
+            }
+        }
+    }
+
     private func openAddProviderAccountWindow(provider: CodexBarProvider) {
         self.requestCloseStatusItemMenu()
         DetachedWindowPresenter.shared.show(
@@ -4543,6 +4732,8 @@ struct MenuBarView: View {
     }
 
     private func handleMenuPresentationOpened() {
+        store.refreshDesktopRoute()
+        store.verifySavedRoute()
         self.toolUsageStore.refreshIfNeeded()
         Task { await self.antigravityStore.refreshAllIfNeeded(force: false) }
         countdownTimerConnection?.cancel()
@@ -4550,7 +4741,7 @@ struct MenuBarView: View {
         runningThreadTimerConnection?.cancel()
         runningThreadTimerConnection = runningThreadTimer.connect()
         store.markActiveAccount()
-        isProvidersExpanded = false
+        isProvidersExpanded = true
         refreshRunningThreadAttribution()
         triggerRefreshOnOpenIfNeeded()
         self.refreshMonitorPageData()
@@ -4629,6 +4820,7 @@ struct MenuBarView: View {
     }
 
     private func handleMenuPresentationClosed() {
+        switchFeedback = nil
         runningThreadRefreshController.reset()
         countdownTimerConnection?.cancel()
         countdownTimerConnection = nil
@@ -5401,6 +5593,78 @@ private struct AddProviderSheet: View {
     }
 }
 
+private struct ProviderEditor: View {
+    let provider: CodexBarProvider
+    let account: CodexBarProviderAccount?
+    let onSave: (String, String, CodexBarWireAPI, String, String) throws -> Void
+    let onCancel: () -> Void
+    @State private var name = ""
+    @State private var address = ""
+    @State private var wire = CodexBarWireAPI.responses
+    @State private var model = ""
+    @State private var key = ""
+    @State private var errorText = ""
+    @State private var confirmAddress = false
+
+    private func save() {
+        do {
+            try onSave(name, address.trimmingCharacters(in: .whitespacesAndNewlines), wire, model, key)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(provider.label).font(.headline).lineLimit(1)
+            Form {
+                TextField(account == nil ? (L.zh ? "站点名称" : "Provider") : (L.zh ? "账号名称" : "Account"), text: $name)
+                if account != nil {
+                    SecureField(L.zh ? "新 API Key" : "New API key", text: $key)
+                    Text(L.zh ? "留空保留原密钥" : "Leave blank to keep the existing key").font(.caption)
+                } else {
+                    TextField("Base URL", text: $address)
+                    Picker(L.addProviderWireAPI, selection: $wire) {
+                        ForEach(CodexBarWireAPI.allCases) { Text($0.title).tag($0) }
+                    }.pickerStyle(.segmented)
+                    TextField(L.addProviderModel, text: $model)
+                    Text(wire == .chat ? L.addProviderWireAPIChatHint :
+                         (L.zh ? "模型 ID 可留空，使用默认模型" : "Leave blank for the default model"))
+                        .font(.caption)
+                }
+            }
+            if !errorText.isEmpty { Text(errorText).foregroundStyle(.red).font(.callout) }
+            HStack {
+                Spacer()
+                Button(L.zh ? "取消" : "Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+                Button(L.zh ? "保存" : "Save") {
+                    if account == nil && address.trimmingCharacters(in: .whitespacesAndNewlines) != provider.baseURL {
+                        confirmAddress = true
+                    } else { save() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          (account == nil && wire == .chat && model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .onAppear {
+            name = account?.label ?? provider.label
+            address = provider.baseURL ?? ""
+            wire = provider.wireAPI
+            model = provider.selectedModelID ?? provider.defaultModel ?? ""
+        }
+        .alert(L.zh ? "确认更换中转站地址？" : "Change provider address?", isPresented: $confirmAddress) {
+            Button(L.zh ? "取消" : "Cancel", role: .cancel) {}
+            Button(L.zh ? "确认更换" : "Change", action: save)
+        } message: {
+            Text(L.zh ? "此站全部账号的密钥将用于新地址。请确认地址可信。\n\(address)" :
+                 "All account keys on this provider will be used at the new address. Verify it first.\n\(address)")
+        }
+    }
+}
+
 private struct AddProviderAccountSheet: View {
     let provider: CodexBarProvider
     let onSave: (String, String) -> Void
@@ -5613,12 +5877,14 @@ private struct EditOpenRouterModelSheet: View {
 
 private struct OpenRouterProviderRowView: View {
     let provider: CodexBarProvider
-    let isActiveProvider: Bool
-    let activeAccountId: String?
+    let automatic: Bool
+    let savedAccountID: String?
+    let traffic: (CodexBarProviderAccount) -> AccountTraffic
     let onActivate: (CodexBarProviderAccount) -> Void
     let onSelectModel: (String) -> Void
     let onAddAccount: () -> Void
     let onEditModel: () -> Void
+    let onEditAccount: (CodexBarProviderAccount) -> Void
     let onDeleteAccount: (CodexBarProviderAccount) -> Void
 
     private var orderedPinnedModelIDs: [String] {
@@ -5636,13 +5902,9 @@ private struct OpenRouterProviderRowView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(isActiveProvider ? MenuSurface.accent : Color.white.opacity(0.36))
-                    .frame(width: 7, height: 7)
-
                 Text(provider.label)
                     .font(MenuSurface.font(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundColor(isActiveProvider ? MenuSurface.accent : .white)
+                    .foregroundColor(.white)
 
                 Text(provider.openRouterEffectiveModelID ?? "No model selected")
                     .font(MenuSurface.font(size: 9, design: .monospaced))
@@ -5707,7 +5969,9 @@ private struct OpenRouterProviderRowView: View {
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.mini)
                                 .font(MenuSurface.font(size: 9, weight: .medium))
-                                .tint(MenuSurface.accent)
+                                .tint(automatic ? Color.gray : MenuSurface.accent)
+                                .disabled(automatic)
+                                .help(automatic ? AccountTraffic.automaticHint : modelID)
                             }
                         }
                         .padding(.leading, 14)
@@ -5736,14 +6000,10 @@ private struct OpenRouterProviderRowView: View {
                     .fill(MenuSurface.line)
                     .frame(height: 1)
                 HStack(spacing: 6) {
+                    let state = traffic(account)
+                    state.indicator
                     Text(account.label)
-                        .font(MenuSurface.font(size: 11, weight: account.id == activeAccountId ? .semibold : .regular, design: .monospaced))
-
-                    if account.id == activeAccountId {
-                        Image(systemName: "checkmark")
-                            .font(MenuSurface.font(size: 9, weight: .semibold))
-                            .foregroundColor(MenuSurface.accent)
-                    }
+                        .font(MenuSurface.font(size: 11, weight: state == .current ? .semibold : .regular, design: .monospaced))
 
                     Spacer()
 
@@ -5753,16 +6013,17 @@ private struct OpenRouterProviderRowView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    if account.id != activeAccountId || isActiveProvider == false {
-                        Button(L.zh ? "使用" : "Use") {
-                            onActivate(account)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
-                        .font(MenuSurface.font(size: 10, weight: .medium))
-                        .tint(MenuSurface.accent)
-                        .disabled(provider.openRouterEffectiveModelID == nil)
+                    state.useButton(automatic: automatic, saved: savedAccountID == account.id) { onActivate(account) }
+
+                    Button {
+                        onEditAccount(account)
+                    } label: {
+                        Image(systemName: "pencil")
+                            .font(MenuSurface.font(size: 11))
+                            .frame(width: 16, height: 16)
                     }
+                    .buttonStyle(.borderless)
+                    .help(L.zh ? "编辑账号" : "Edit account")
 
                     Button {
                         onDeleteAccount(account)
@@ -5773,15 +6034,80 @@ private struct OpenRouterProviderRowView: View {
                     .buttonStyle(.borderless)
                     .foregroundColor(.secondary)
                 }
-                .padding(.leading, 14)
             }
         }
         .padding(.vertical, 10)
         .padding(.horizontal, 11)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(MenuSurface.raised.opacity(isActiveProvider ? 1 : 0.78))
+                .fill(MenuSurface.raised)
         )
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(isActiveProvider ? MenuSurface.accent.opacity(0.55) : MenuSurface.line, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MenuSurface.line, lineWidth: 1))
+    }
+}
+
+private struct OfficialPoolSwitchStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: 7) {
+                configuration.label
+                Capsule()
+                    .fill(configuration.isOn ? Color.blue : Color.white.opacity(0.20))
+                    .frame(width: 32, height: 17)
+                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                        Circle().fill(.white).frame(width: 13, height: 13).padding(2)
+                    }
+            }
+            .frame(height: 21)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(configuration.isOn ? (L.zh ? "开启" : "On") : (L.zh ? "关闭" : "Off"))
+    }
+}
+
+private struct ThirdPartyRouteStatus: View {
+    @ObservedObject var store: TokenStore
+    let route: ResolvedCodexRoute
+    let seen: RouteObservation
+    @State private var bridgeReady = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text((L.zh ? "请求目标 · " : "Target · ") + route.targetProvider.label + " · " + route.targetAccount.label)
+                .font(MenuSurface.font(size: 11, weight: .semibold)).lineLimit(1)
+            if !bridgeReady {
+                Text(L.zh ? "旧线程网关未就绪，请检查端口 1456 并重新启动 Codexbar。" : "Legacy gateway unavailable. Check port 1456 and restart Codexbar.")
+                    .foregroundStyle(.orange)
+            }
+            if seen.official > 0 || seen.other > 0 {
+                Text(L.zh ? "检测到其他线路。OpenAI 或旧网关 \(seen.official) 次，其他地址 \(seen.other) 次。请检查旧客户端。"
+                          : "Other traffic detected. OpenAI or old gateway \(seen.official), other endpoints \(seen.other). Check older clients.")
+                    .foregroundStyle(.orange)
+            }
+            if !seen.available {
+                Text(L.zh ? "等待可读取的 Codex HTTP 日志" : "Waiting for readable Codex HTTP logs")
+            } else if seen.direct + seen.bridge > 0 {
+                Text(L.zh ? "近 5 分钟 HTTP 成功 · 目标地址 \(seen.direct) · 旧线程转发 \(seen.bridge)"
+                          : "HTTP successes in 5 min · target \(seen.direct) · legacy bridge \(seen.bridge)")
+            } else {
+                Text(L.zh ? "尚未观察到目标 HTTP 请求成功。恢复旧线程时请保持 Codexbar 运行。"
+                          : "No confirmed HTTP success yet. Keep Codexbar running for old threads.")
+            }
+            if seen.failed > 0 {
+                Text(L.zh ? "同期未成功的请求 · \(seen.failed)" : "Unsuccessful requests · \(seen.failed)")
+                    .foregroundStyle(.orange)
+            }
+        }
+        .font(MenuSurface.font(size: 10)).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .task(id: store.routeChangedAt) {
+            while !Task.isCancelled {
+                bridgeReady = store.isRouteListenerReady
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
     }
 }

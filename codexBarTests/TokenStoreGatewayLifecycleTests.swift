@@ -259,6 +259,7 @@ final class TokenStoreGatewayLifecycleTests: CodexBarTestCase {
         )
 
         let store = TokenStore(
+            requireDesktopExit: false, // 此用例只测旧租约，模拟仍存活的进程。
             syncService: RecordingSyncService(),
             openAIAccountGatewayService: OpenAIAccountGatewayControllerSpy(),
             openRouterGatewayService: openRouterGateway,
@@ -333,6 +334,7 @@ final class TokenStoreGatewayLifecycleTests: CodexBarTestCase {
         )
 
         let store = TokenStore(
+            requireDesktopExit: false, // 保留对已有租约释放逻辑的独立验证。
             syncService: RecordingSyncService(),
             openAIAccountGatewayService: OpenAIAccountGatewayControllerSpy(),
             openRouterGatewayService: openRouterGateway,
@@ -773,6 +775,7 @@ final class TokenStoreGatewayLifecycleTests: CodexBarTestCase {
             id: "compatible-provider",
             kind: .openAICompatible,
             label: "Compatible",
+            baseURL: "https://example.invalid/v1",
             activeAccountId: compatibleAccount.id,
             accounts: [compatibleAccount]
         )
